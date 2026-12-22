@@ -1,7 +1,10 @@
 from datetime import datetime, timezone
-from sqlalchemy import String, Integer, Float, DateTime, Text, UniqueConstraint
+from sqlalchemy import String, Integer, Float, DateTime, Text, Boolean, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 from app.db import Base
+
+def utcnow():
+    return datetime.now(timezone.utc)
 
 class MemberState(Base):
     __tablename__ = "member_state"
@@ -10,7 +13,7 @@ class MemberState(Base):
     chat_id: Mapped[str] = mapped_column(String(64), index=True)
     user_id: Mapped[str] = mapped_column(String(64), index=True)
     warnings: Mapped[int] = mapped_column(Integer, default=0)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 class ModerationEvent(Base):
     __tablename__ = "moderation_events"
@@ -22,4 +25,21 @@ class ModerationEvent(Base):
     confidence: Mapped[float] = mapped_column(Float)
     action: Mapped[str] = mapped_column(String(30))
     explanation: Mapped[str] = mapped_column(Text, default="")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+class ChatSettings(Base):
+    __tablename__ = "chat_settings"
+    chat_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    anti_raid: Mapped[bool] = mapped_column(Boolean, default=True)
+    welcome: Mapped[bool] = mapped_column(Boolean, default=True)
+    smart_help: Mapped[bool] = mapped_column(Boolean, default=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+class Appeal(Base):
+    __tablename__ = "appeals"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    chat_id: Mapped[str] = mapped_column(String(64), index=True)
+    user_id: Mapped[str] = mapped_column(String(64), index=True)
+    message: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(20), default="open")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
