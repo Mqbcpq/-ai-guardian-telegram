@@ -1,6 +1,6 @@
 # AI Guardian — Telegram Group Security Bot
 
-Version 0.3 is an expanded prototype for AI-assisted group moderation and admin workflows.
+Version 0.4 adds a configurable 20-feature safety framework on top of the v0.3 moderation prototype.
 
 ## Implemented in this prototype
 - AI-assisted spam, suspicious-link, scam, harassment and threat classification with NVIDIA-first provider failover.
@@ -13,6 +13,35 @@ Version 0.3 is an expanded prototype for AI-assisted group moderation and admin 
 - Welcome messages for new members and a heuristic warning when a newcomer first name matches an admin first name.
 - Admin-only `/backup` exports settings as JSON; `/restore JSON` restores a backup for the same chat.
 - Permanent bans are never automated; AI/provider failure never triggers punishment.
+
+## 20-feature framework (v0.4)
+
+The admin panel now exposes switches for these capabilities:
+
+1. Short rolling conversation context for classification (process-local).
+2. Persian text normalization and a Finglish hint detector (not a full translator).
+3. AI tone labels for possible sarcasm/joking; these remain uncertain signals.
+4. Message-burst detection for possible raid waves (process-local heuristic).
+5. Image attachment detection and review notice; **automatic image understanding is not connected yet**.
+6. URL caution heuristics for shortened links, unusual subdomains and selected TLDs; **no live reputation database is connected**.
+7. Repeated-message fingerprint detection within a chat (process-local).
+8. Per-user burst behavior signal (process-local).
+9. Admin-name collision warning for new members; this is not identity verification.
+10. Review/quarantine feature switch and risk signal foundation; no isolated quarantine chat is configured yet.
+11. Expanded inline admin controls for feature switches.
+12. Feature switch foundation for delegated moderator roles; granular role policy is not yet enforced.
+13. Appeal records with admin review; full ticket lifecycle and private admin delivery are still pending.
+14. Event-count reporting for recent moderation activity.
+15. Custom-rule matching helper; rule storage and admin editor are still pending.
+16. Per-chat settings foundation for multiple groups; there is no separate web dashboard.
+17. Personalized welcome toggle; current welcome text is a basic template.
+18. Smart-help toggle and group rules command.
+19. Health endpoint for external uptime checks; no alerting/monitoring integration yet.
+20. Simulation mode, enabled by default, records proposed actions without deleting or muting based on AI verdicts.
+
+**Safety defaults:** simulation mode is on; image moderation is review-only; URL checks are caution heuristics, not proof; AI classification is probabilistic. Do not treat name similarity, sarcasm labels, or a link warning as proof of misconduct.
+
+**Deployment note:** adding new ChatSettings columns requires a database migration for an existing database. create_all does not add columns to an existing table. This project is not yet deployed or validated in a live group.
 
 ## Commands
 - `/start`, `/help`, `/status`, `/rules`
