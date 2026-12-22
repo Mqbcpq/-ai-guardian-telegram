@@ -1,29 +1,39 @@
 """Small, conservative helpers for AI Guardian's optional safety features.
 
-Heuristic results are signals for review, never proof of wrongdoing.
+Heuristic results are signals for review, never proof of wrongdoing. Process-local
+caches are bounded to prevent untrusted chat/user IDs from growing memory forever.
 """
 import re
 import time
 import hashlib
 import unicodedata
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from urllib.parse import urlparse
 
-# Process-local caches are intentionally bounded. A persistent shared store is needed
-# before enabling multiple replicas.
-_recent_text = defaultdict(lambda: deque(maxlen=8))
-_recent_activity = defaultdict(deque)
-_recent_fingerprints = defaultdict(lambda: deque(maxlen=20))
+_MAX_CACHE_KEYS = 4096
+_recent_text = OrderedDict()
+_recent_activity = OrderedDict()
+_recent_fingerprints = OrderedDict()
 
 _TRANSLIT = str.maketrans({
     "۰":"0","۱":"1","۲":"2","۳":"3","۴":"4","۵":"5","۶":"6","۷":"7","۸":"8","۹":"9",
     "ي":"ی","ك":"ک","ۀ":"ه","ة":"ه","أ":"ا","إ":"ا","ؤ":"و","ئ":"ی",
 })
 
+def _bounded_get(cache: OrderedDict, key, factory):
+    value = cache.get(key)
+    if value is not None:
+        cache.move_to_end(key)
+        return value
+    value = factory()
+    cache[key] = value
+    while len(cache) > _MAX_CACHE_KEYS:
+        cache.popitem(last=False)
+    return value
+
 def normalize_text(value: str) -> str:
     value = unicodedata.normalize("NFKC", value or "").translate(_TRANSLIT).casefold()
     value = "".join(ch for ch in value if not unicodedata.category(ch).startswith("M"))
-    # Common spacing and punctuation normalization; do not pretend this is full Finglish translation.
     value = re.sub(r"[\u200c\u200f\u202a-\u202e]", " ", value)
     value = re.sub(r"[^\w\s:/.-]", " ", value)
     return re.sub(r"\s+", " ", value).strip()
@@ -60,21 +70,22 @@ def link_risk(value: str) -> list[str]:
 def duplicate_fingerprint(chat_id: int, text: str) -> tuple[str, bool]:
     normalized = normalize_text(text)
     digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
-    bucket = _recent_fingerprints[str(chat_id)]
+    bucket = _bounded_get(_recent_fingerprints, str(chat_id), lambda: deque(maxlen=20))
     duplicate = digest in bucket
     bucket.append(digest)
     return digest, duplicate
 
 def remember_context(chat_id: int, user_id: int, text: str) -> str:
     key = (str(chat_id), str(user_id))
-    history = _recent_text[key]
+    history = _bounded_get(_recent_text, key, lambda: deque(maxlen=8))
     context = "\n".join(list(history)[-5:])
     history.append((text or "")[:500])
     return context
 
 def behavior_burst(chat_id: int, user_id: int, limit: int = 12, window: int = 30) -> bool:
     now = time.monotonic()
-    bucket = _recent_activity[(str(chat_id), str(user_id))]
+    key = (str(chat_id), str(user_id))
+    bucket = _bounded_get(_recent_activity, key, deque)
     while bucket and now - bucket[0] > window:
         bucket.popleft()
     bucket.append(now)
