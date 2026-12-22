@@ -200,6 +200,11 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
                     await answer_callback(callback["id"], "این مورد قبلاً بررسی شده یا وجود ندارد.")
                     return {"ok": True}
                 if decision == "restrict":
+                    # Reviewers may triage cases, but only a real Telegram group
+                    # administrator may approve a restriction.
+                    if not await _admin(chat_id, user_id):
+                        await answer_callback(callback["id"], "اعمال محدودیت فقط با تأیید مدیر اصلی مجاز است.")
+                        return {"ok": True}
                     try:
                         await mute_member(chat_id, int(case.user_id), settings.mute_minutes)
                         case.status = "restricted_by_admin"
