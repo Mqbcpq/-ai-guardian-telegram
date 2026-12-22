@@ -28,4 +28,15 @@ class Settings(BaseSettings):
     mute_minutes: int = 10
     max_message_chars: int = 3500
 
+    virustotal_api_key: str = ""
+    vision_api_key: str = ""
+    vision_base_url: str = ""
+    vision_model: str = ""
+    redis_url: str = ""
+    dashboard_token: str = ""
+    monitor_alert_webhook: str = ""
+    scheduled_reports_enabled: bool = True
+    daily_report_hour_utc: int = 8
+    weekly_report_weekday: int = 0
+
 settings = Settings()
