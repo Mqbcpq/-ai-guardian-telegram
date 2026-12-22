@@ -12,6 +12,7 @@ from app.features import (duplicate_fingerprint, link_risk, remember_context,
                           custom_rule_match)
 from app.telegram import (send_message, delete_message, mute_member, get_chat_member,
                           get_chat_administrators, answer_callback)
+from app.integrations import check_url_reputation, inspect_telegram_photo, send_outage_alert
 
 FEATURES = (
     "anti_raid", "welcome", "smart_help", "context_memory", "finglish_detection",
@@ -39,6 +40,7 @@ async def health():
             connection.exec_driver_sql("SELECT 1")
         return {"status": "ok", "database": "ok"}
     except Exception:
+        await send_outage_alert("AI Guardian health check failed: database unavailable")
         raise HTTPException(status_code=503, detail="database unavailable")
 
 def _settings(chat_id: int):
@@ -408,7 +410,19 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
         return {"ok": True}
 
     if flags["image_moderation"] and image_needs_review(message):
-        await _quarantine_notice(chat_id, user_id, message_id, "Image attachment requires human review; vision model is not connected.")
+        photos = message.get("photo") or []
+        file_id = photos[-1].get("file_id") if photos else (message.get("document") or {}).get("file_id")
+        if file_id:
+            try:
+                image_result = await inspect_telegram_photo(file_id)
+                if image_result.get("verdict") in {"review", "harmful"}:
+                    await _quarantine_notice(chat_id, user_id, message_id,
+                        "Image model review signal: " + str(image_result.get("reason", "uncertain"))[:220])
+                return {"ok": True}
+            except Exception:
+                await _quarantine_notice(chat_id, user_id, message_id, "Image provider unavailable; human review required.")
+                return {"ok": True}
+        await _quarantine_notice(chat_id, user_id, message_id, "Image could not be retrieved; human review required.")
         return {"ok": True}
 
     session = SessionLocal()
@@ -429,6 +443,15 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
     if flags["duplicate_detection"]:
         _, duplicate = duplicate_fingerprint(chat_id, text)
     link_reasons = link_risk(text) if flags["link_reputation"] else []
+    if flags["link_reputation"]:
+        import re
+        urls = re.findall(r"https?://[^\\s<>]+|www\\.[^\\s<>]+", text, re.I)[:3]
+        for raw_url in urls:
+            checked = await check_url_reputation(raw_url if "://" in raw_url else "http://" + raw_url)
+            if checked.get("verdict") == "flagged":
+                link_reasons.append("live_reputation_flagged")
+            elif not checked.get("configured"):
+                link_reasons.append("live_reputation_unconfigured")
     reply = message.get("reply_to_message") or {}
     context = (reply.get("text") or reply.get("caption") or "")[:1200]
     if flags["context_memory"]:
