@@ -5,7 +5,7 @@ from app.config import settings
 from app.db import SessionLocal
 from app.models import MemberState, ModerationEvent
 
-async def evaluate(chat_id: int, user_id: int, message_id: int, text: str, is_admin: bool, context: str = ""):
+async def evaluate(chat_id: int, user_id: int, message_id: int, text: str, is_admin: bool, context: str = "", simulation: bool = True):
     if is_admin or not text or not text.strip():
         return {"action": "allow", "category": "none", "confidence": 0, "reason": "Exempt or empty"}
     result, provider = await classify_message(text, context)
@@ -37,13 +37,16 @@ async def evaluate(chat_id: int, user_id: int, message_id: int, text: str, is_ad
         risk_score = min(100, state.warnings * 20 + (20 if category in {"threat", "scam"} else 0))
         if state.warnings >= settings.warnings_before_mute and confidence >= settings.mute_threshold:
             action = "mute"
+        logged_action = f"would_{action}" if simulation and action != "allow" else action
         session.add(ModerationEvent(
             chat_id=str(chat_id), user_id=str(user_id), message_id=str(message_id),
-            category=category, confidence=confidence, action=action,
-            explanation=f"{result['reason']} [tone={tone}; risk={risk_score}; provider={provider}]"
+            category=category, confidence=confidence, action=logged_action,
+            explanation=f"{result['reason']} [tone={tone}; risk={risk_score}; provider={provider}; simulation={simulation}]"
         ))
         session.commit()
-        return {"action": action, "category": category, "confidence": confidence,
+        effective_action = "allow" if simulation else action
+        return {"action": effective_action, "would_action": action, "simulation": simulation,
+                "category": category, "confidence": confidence,
                 "reason": result["reason"], "warnings": state.warnings,
                 "risk_score": risk_score, "tone": tone, "provider": provider}
     finally:
