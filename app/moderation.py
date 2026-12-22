@@ -1,27 +1,26 @@
+from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 from app.ai import classify_message
 from app.config import settings
 from app.db import SessionLocal
 from app.models import MemberState, ModerationEvent
 
-async def evaluate(chat_id: int, user_id: int, message_id: int, text: str, is_admin: bool):
-    if is_admin:
-        return {"action": "allow", "category": "none", "confidence": 0, "reason": "Admin exemption"}
-    if not text or not text.strip():
-        return {"action": "allow", "category": "none", "confidence": 0, "reason": "No text"}
-
-    result, provider = await classify_message(text)
+async def evaluate(chat_id: int, user_id: int, message_id: int, text: str, is_admin: bool, context: str = ""):
+    if is_admin or not text or not text.strip():
+        return {"action": "allow", "category": "none", "confidence": 0, "reason": "Exempt or empty"}
+    result, provider = await classify_message(text, context)
     if result is None:
         return {"action": "allow", "category": "none", "confidence": 0,
                 "reason": "AI unavailable; no automated punishment", "provider": provider}
 
-    category = result["category"]
-    confidence = result["confidence"]
+    category, confidence = result["category"], result["confidence"]
+    tone = result.get("tone", "unclear")
     action = "allow"
+    # Joking/unclear tone lowers the chance of false-positive harassment action.
     if category in {"spam", "suspicious_link", "scam"} and confidence >= settings.delete_threshold:
         action = "delete"
     elif category in {"harassment", "threat"} and confidence >= settings.warn_threshold:
-        action = "warn"
+        action = "warn" if tone in {"joking", "unclear"} else "warn"
     elif confidence >= settings.warn_threshold and category != "none":
         action = "warn"
 
@@ -33,17 +32,32 @@ async def evaluate(chat_id: int, user_id: int, message_id: int, text: str, is_ad
             state = MemberState(chat_id=str(chat_id), user_id=str(user_id), warnings=0)
             session.add(state)
             session.flush()
-        if action == "warn":
+        if action in {"warn", "delete"}:
             state.warnings += 1
-            if state.warnings >= settings.warnings_before_mute and confidence >= settings.mute_threshold:
-                action = "mute"
+        risk_score = min(100, state.warnings * 20 + (20 if category in {"threat", "scam"} else 0))
+        if state.warnings >= settings.warnings_before_mute and confidence >= settings.mute_threshold:
+            action = "mute"
         session.add(ModerationEvent(
             chat_id=str(chat_id), user_id=str(user_id), message_id=str(message_id),
             category=category, confidence=confidence, action=action,
-            explanation=f"{result['reason']} [provider={provider}]"
+            explanation=f"{result['reason']} [tone={tone}; risk={risk_score}; provider={provider}]"
         ))
         session.commit()
         return {"action": action, "category": category, "confidence": confidence,
-                "reason": result["reason"], "warnings": state.warnings, "provider": provider}
+                "reason": result["reason"], "warnings": state.warnings,
+                "risk_score": risk_score, "tone": tone, "provider": provider}
+    finally:
+        session.close()
+
+def report_counts(chat_id: int, days: int = 1):
+    session = SessionLocal()
+    try:
+        since = datetime.now(timezone.utc) - timedelta(days=days)
+        events = session.scalars(select(ModerationEvent).where(
+            ModerationEvent.chat_id == str(chat_id), ModerationEvent.created_at >= since)).all()
+        counts = {}
+        for event in events:
+            counts[event.action] = counts.get(event.action, 0) + 1
+        return {"total": len(events), "counts": counts}
     finally:
         session.close()
