@@ -73,3 +73,15 @@ Image understanding, live URL reputation, scheduled push reports, a separate mul
 - The AI's joke/hostility label is probabilistic and must not be treated as proof of intent.
 - Database `create_all` creates new tables but does not migrate existing table schemas.
 - The app has not yet been deployed or tested against a live Telegram group. Run the CI checks and validate permissions, privacy notices, and false-positive rates before production use.
+
+## External integrations (v0.6 groundwork)
+
+Optional provider adapters are now wired with conservative review-only behavior:
+- VirusTotal URL lookup: set `VIRUSTOTAL_API_KEY`. A flagged URL opens the existing review path; unknown/unscanned results are not treated as safe.
+- Vision inspection: set `VISION_API_KEY`, `VISION_BASE_URL` (OpenAI-compatible API base ending in /v1), and `VISION_MODEL`. Images are fetched from Telegram and classified as allow/review/harmful; uncertain/provider-failure cases go to human review. The provider must support image_url chat-completions.
+- Redis: set `REDIS_URL`. Shared duplicate fingerprints use Redis when reachable; process-local bounded caches remain the fallback. Configure Redis with TLS and a private network where possible.
+- Scheduled reports: enabled by default; daily and weekly UTC jobs send to chats with recorded moderation events. Set `SCHEDULED_REPORTS_ENABLED=false` to disable, `DAILY_REPORT_HOUR_UTC` (0-23), and `WEEKLY_REPORT_WEEKDAY` (0=Monday).
+- Multi-group dashboard API: set a long random `DASHBOARD_TOKEN`, then call `GET /dashboard` with `X-Dashboard-Token`. It returns aggregate counts and chat IDs only, not message content.
+- Outage alerts: set `MONITOR_ALERT_WEBHOOK` to a trusted HTTPS webhook endpoint; database health failures send an alert. The external monitor still needs to ping `/health` independently.
+
+These integrations are optional and cannot be considered live until credentials are configured and a real service test succeeds. Never commit secrets. Use GitHub Actions repository secrets or the hosting provider's secret manager. For production, run one scheduler instance only (or add a distributed scheduler lock) to avoid duplicate reports. Redis currently shares duplicate fingerprints; context and burst counters still use bounded process-local memory.
