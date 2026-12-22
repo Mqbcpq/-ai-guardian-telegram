@@ -17,11 +17,14 @@ async def evaluate(chat_id: int, user_id: int, message_id: int, text: str, is_ad
     tone = result.get("tone", "unclear")
     action = "allow"
     # Joking/unclear tone lowers the chance of false-positive harassment action.
-    if category in {"profanity", "harassment"} and confidence >= settings.delete_threshold:
+    if category == "profanity" and confidence >= settings.warn_threshold:
+        # Clear abusive profanity is removed immediately and also counts as a warning.
+        action = "delete"
+    elif category == "harassment" and confidence >= settings.delete_threshold:
         action = "delete"
     elif category in {"spam", "suspicious_link", "scam"} and confidence >= settings.delete_threshold:
         action = "delete"
-    elif category in {"profanity", "harassment", "threat"} and confidence >= settings.warn_threshold:
+    elif category in {"harassment", "threat"} and confidence >= settings.warn_threshold:
         action = "warn"
     elif confidence >= settings.warn_threshold and category != "none":
         action = "warn"
