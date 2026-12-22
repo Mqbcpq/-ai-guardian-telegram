@@ -28,3 +28,30 @@ def test_custom_rule_match():
 def test_image_detection_only_flags_presence():
     assert image_needs_review({"photo": [{"file_id": "abc"}]})
     assert not image_needs_review({"text": "hello"})
+
+
+def test_process_local_caches_are_bounded():
+    import app.features as features
+
+    old_limit = features._MAX_CACHE_KEYS
+    try:
+        features._MAX_CACHE_KEYS = 3
+        features._recent_text.clear()
+        for user_id in range(10):
+            features.remember_context(-1002, user_id, "hello")
+        assert len(features._recent_text) <= 3
+
+        features._recent_fingerprints.clear()
+        for chat_id in range(10):
+            features.duplicate_fingerprint(chat_id, "same text")
+        assert len(features._recent_fingerprints) <= 3
+
+        features._recent_activity.clear()
+        for user_id in range(10):
+            features.behavior_burst(-1002, user_id, limit=2, window=10)
+        assert len(features._recent_activity) <= 3
+    finally:
+        features._MAX_CACHE_KEYS = old_limit
+        features._recent_text.clear()
+        features._recent_fingerprints.clear()
+        features._recent_activity.clear()
