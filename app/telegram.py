@@ -43,6 +43,14 @@ async def mute_member(chat_id: int, user_id: int, minutes: int):
     return await call("restrictChatMember", {"chat_id": chat_id, "user_id": user_id,
         "permissions": permissions, "until_date": until})
 
+async def ban_member(chat_id: int, user_id: int, hours: int = 24):
+    """Temporarily ban a member; Telegram lifts the ban at until_date."""
+    from datetime import datetime, timezone, timedelta
+    until = int((datetime.now(timezone.utc) + timedelta(hours=hours)).timestamp())
+    return await call("banChatMember", {"chat_id": chat_id, "user_id": user_id,
+        "until_date": until, "revoke_messages": False})
+
+
 async def get_chat_member(chat_id: int, user_id: int):
     return await call("getChatMember", {"chat_id": chat_id, "user_id": user_id})
 
