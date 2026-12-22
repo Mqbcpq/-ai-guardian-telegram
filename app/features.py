@@ -21,7 +21,7 @@ _TRANSLIT = str.maketrans({
 })
 
 def normalize_text(value: str) -> str:
-    value = unicodedata.normalize("NFKC", value or "").translate(_TRANSLIT).casefold()
+    value = unicodedata.normalize("NFKC", value or "").translate(_TRANSLIT).casefold()\n    value = "".join(ch for ch in value if not unicodedata.category(ch).startswith("M"))
     # Common spacing and punctuation normalization; do not pretend this is full Finglish translation.
     value = re.sub(r"[\u200c\u200f\u202a-\u202e]", " ", value)
     value = re.sub(r"[^\w\s:/.-]", " ", value)
