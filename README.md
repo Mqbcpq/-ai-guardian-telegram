@@ -7,7 +7,7 @@ Version 0.5 completes several of the previously partial controls and adds persis
 - Context-aware classification using replied-to message text and a tone label to help distinguish joking from targeted abuse.
 - Warning count and a basic 0–100 risk indicator; repeat high-confidence violations can trigger temporary mute.
 - Admin-only inline settings panel with anti-raid, welcome and smart-help toggles.
-- Sliding-window burst guard: more than eight messages from one non-admin in ten seconds triggers deletion of the current message and a cooldown notice. Its counters are in memory and reset on process restart.
+- Per-user sliding-window burst guard: more than eight messages in ten seconds creates a review signal; outside simulation mode it opens a human-review case rather than automatically deleting or muting. Counters are process-local and reset on restart.
 - Daily and weekly moderation reports.
 - Appeals via `/appeal explanation`; admins can review open appeals using `/appeals` and mark them reviewed.
 - Welcome messages for new members and a heuristic warning when a newcomer first name matches an admin first name.
