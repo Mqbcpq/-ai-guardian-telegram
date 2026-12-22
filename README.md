@@ -1,6 +1,6 @@
 # AI Guardian — Telegram Group Security Bot
 
-Version 0.4 adds a configurable 20-feature safety framework on top of the v0.3 moderation prototype.
+Version 0.5 completes several of the previously partial controls and adds persistent moderation workflows.
 
 ## Implemented in this prototype
 - AI-assisted spam, suspicious-link, scam, harassment and threat classification with NVIDIA-first provider failover.
@@ -14,34 +14,43 @@ Version 0.4 adds a configurable 20-feature safety framework on top of the v0.3 m
 - Admin-only `/backup` exports settings as JSON; `/restore JSON` restores a backup for the same chat.
 - Permanent bans are never automated; AI/provider failure never triggers punishment.
 
-## 20-feature framework (v0.4)
+## 20-feature framework (v0.5)
 
-The admin panel now exposes switches for these capabilities:
+The 23 admin switches include the original controls and these implemented foundations:
 
-1. Short rolling conversation context for classification (process-local).
-2. Persian text normalization and a Finglish hint detector (not a full translator).
-3. AI tone labels for possible sarcasm/joking; these remain uncertain signals.
-4. Message-burst detection for possible raid waves (process-local heuristic).
-5. Image attachment detection and review notice; **automatic image understanding is not connected yet**.
-6. URL caution heuristics for shortened links, unusual subdomains and selected TLDs; **no live reputation database is connected**.
-7. Repeated-message fingerprint detection within a chat (process-local).
-8. Per-user burst behavior signal (process-local).
-9. Admin-name collision warning for new members; this is not identity verification.
-10. Review/quarantine feature switch and risk signal foundation; no isolated quarantine chat is configured yet.
-11. Expanded inline admin controls for feature switches.
-12. Feature switch foundation for delegated moderator roles; granular role policy is not yet enforced.
-13. Appeal records with admin review; full ticket lifecycle and private admin delivery are still pending.
-14. Event-count reporting for recent moderation activity.
-15. Custom-rule matching helper; rule storage and admin editor are still pending.
-16. Per-chat settings foundation for multiple groups; there is no separate web dashboard.
-17. Personalized welcome toggle; current welcome text is a basic template.
-18. Smart-help toggle and group rules command.
-19. Health endpoint for external uptime checks; no alerting/monitoring integration yet.
-20. Simulation mode, enabled by default, records proposed actions without deleting or muting based on AI verdicts.
+1. Short rolling per-user context for AI classification (in-memory, bounded).
+2. Persian normalization and Finglish hinting.
+3. AI tone labels for possible joking or sarcasm; probabilistic only.
+4. Per-user burst detection for raid-like behavior.
+5. Image attachment detection with human-review case creation; no vision model is connected.
+6. URL caution heuristics; no live reputation provider is connected.
+7. Repeated-message fingerprint detection (in-memory).
+8. Per-user burst anomaly signal.
+9. New-member display-name collision warning; not identity verification.
+10. Human-approved quarantine workflow with dismiss or temporary-restrict actions.
+11. Inline admin feature panel.
+12. Persistent reviewer/moderator roles; only Telegram admins can grant or revoke roles and edit global settings.
+13. Appeal intake and reviewer marking.
+14. Daily/weekly event reports.
+15. Persistent custom phrase rules with add/list/remove commands; matches go to review, not automatic deletion.
+16. Per-chat settings and data separation for multiple groups.
+17. Welcome toggle and basic personalized greeting using display name.
+18. Rules command and smart-help response.
+19. Health endpoint now checks database connectivity.
+20. Simulation mode remains enabled by default and prevents AI verdicts from triggering automated moderation.
 
-**Safety defaults:** simulation mode is on; image moderation is review-only; URL checks are caution heuristics, not proof; AI classification is probabilistic. Do not treat name similarity, sarcasm labels, or a link warning as proof of misconduct.
+### Commands added
+- `/rule_add phrase`, `/rule_list`, `/rule_remove id` — admin-only custom rules.
+- `/mod_grant user_id reviewer|moderator`, `/mod_revoke user_id` — admin-only role management.
+- Quarantine review buttons allow an authorized reviewer to dismiss a case or approve a temporary restriction.
 
-**Deployment note:** adding new ChatSettings columns requires a database migration for an existing database. create_all does not add columns to an existing table. This project is not yet deployed or validated in a live group.
+### Remaining external integrations
+Image understanding, live URL reputation, scheduled push reports, a separate multi-group web dashboard, external health alerts and a durable shared cache (Redis) are not connected. These require additional provider/deployment configuration and are not represented as finished features.
+
+**Safety defaults:** simulation mode is on; image and link signals are review-only; no permanent bans are automated. Similar names and AI tone labels are not proof of wrongdoing.
+
+**Database migration:** startup now applies additive `ALTER TABLE` changes for the new `ChatSettings` switches and creates the new workflow tables without dropping existing data. Back up the database before upgrading.
+
 
 ## Commands
 - `/start`, `/help`, `/status`, `/rules`
