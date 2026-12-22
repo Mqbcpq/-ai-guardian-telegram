@@ -11,7 +11,7 @@ from app.features import (duplicate_fingerprint, link_risk, extract_urls, rememb
                           image_needs_review, behavior_burst, finglish_hint,
                           custom_rule_match)
 from app.telegram import (send_message, delete_message, mute_member, get_chat_member,
-                          get_chat_administrators, answer_callback)
+                          get_chat_administrators, answer_callback, register_webhook)
 from app.integrations import check_url_reputation, inspect_telegram_photo, send_outage_alert, cache_client, shared_duplicate_seen
 from app.scheduler import start_scheduler, stop_scheduler
 
@@ -26,6 +26,16 @@ FEATURES = (
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    if settings.telegram_bot_token and settings.telegram_webhook_secret:
+        base_url = settings.public_base_url.rstrip("/") or "https://ai-guardian-telegram.onrender.com"
+        try:
+            await register_webhook(f"{base_url}/telegram/webhook", settings.telegram_webhook_secret)
+            print("Telegram webhook registered.")
+        except Exception as exc:
+            # Keep the health endpoint available so configuration/API errors are diagnosable.
+            print(f"Telegram webhook registration failed: {type(exc).__name__}: {exc}")
+    else:
+        print("Telegram webhook not registered: bot token or webhook secret is missing.")
     start_scheduler()
     yield
     stop_scheduler()
