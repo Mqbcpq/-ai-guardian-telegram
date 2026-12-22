@@ -269,7 +269,9 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
         if command in {"/help", "/start"}:
             await send_message(chat_id, "🛡 AI Guardian v0.5\n/help | /status | /rules\n/panel | /report | /weekly\n/appeal متن | /appeals\n/rule_add عبارت | /rule_list | /rule_remove شناسه\n/mod_grant شناسه reviewer|moderator | /mod_revoke شناسه\n/backup | /restore JSON")
         elif command == "/status":
-            await send_message(chat_id, f"وضعیت: فعال\nهوش مصنوعی: {'فعال' if settings.ai_enabled else 'غیرفعال'}\nبن موقت پس از {settings.warnings_before_mute} اخطار: {settings.ban_hours} ساعت")
+            flags = _settings(chat_id)
+            mode = "آزمایشی (اقدام واقعی انجام نمی‌شود)" if flags["simulation_mode"] else "عملیاتی (حذف و اخطار فعال است)"
+            await send_message(chat_id, f"وضعیت: فعال\nهوش مصنوعی: {'فعال' if settings.ai_enabled else 'غیرفعال'}\nحالت نظارت: {mode}\nبن موقت پس از {settings.warnings_before_mute} اخطار: {settings.ban_hours} ساعت")
         elif command == "/rules":
             session = SessionLocal()
             try:
