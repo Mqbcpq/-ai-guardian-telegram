@@ -3,7 +3,6 @@ from sqlalchemy.orm import DeclarativeBase, sessionmaker
 from app.config import settings
 
 url = settings.database_url
-# Render supplies postgresql:// URLs; use the installed psycopg v3 driver.
 if url.startswith("postgresql://"):
     url = url.replace("postgresql://", "postgresql+psycopg://", 1)
 connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
@@ -14,5 +13,5 @@ class Base(DeclarativeBase):
     pass
 
 def init_db():
-    from app.models import ModerationEvent, MemberState  # noqa: F401
+    from app.models import ModerationEvent, MemberState, ChatSettings, Appeal
     Base.metadata.create_all(bind=engine)
