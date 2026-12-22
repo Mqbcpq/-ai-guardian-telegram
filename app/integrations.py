@@ -27,7 +27,7 @@ async def inspect_image_bytes(content: bytes, mime_type: str = "image/jpeg") -> 
         response = await client.post(settings.vision_base_url.rstrip("/") + "/chat/completions", headers={"Authorization": "Bearer " + settings.vision_api_key}, json=payload)
         response.raise_for_status()
         raw = response.json()["choices"][0]["message"]["content"]
-    match = re.search(r"\\{.*\\}", raw, re.S)
+    match = re.search(r"\{.*\}", raw, re.S)
     if not match: return {"configured": True, "verdict": "review", "reason": "invalid_provider_response"}
     data = json.loads(match.group(0)); verdict = str(data.get("verdict", "review")).lower()
     if verdict not in {"allow", "review", "harmful"}: verdict = "review"
