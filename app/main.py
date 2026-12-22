@@ -12,7 +12,7 @@ from app.features import (duplicate_fingerprint, link_risk, remember_context,
                           custom_rule_match)
 from app.telegram import (send_message, delete_message, mute_member, get_chat_member,
                           get_chat_administrators, answer_callback)
-from app.integrations import check_url_reputation, inspect_telegram_photo, send_outage_alert, cache_client
+from app.integrations import check_url_reputation, inspect_telegram_photo, send_outage_alert, cache_client, shared_duplicate_seen
 from app.scheduler import start_scheduler, stop_scheduler
 
 FEATURES = (
@@ -465,7 +465,10 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
 
     duplicate = False
     if flags["duplicate_detection"]:
-        _, duplicate = duplicate_fingerprint(chat_id, text)
+        digest, duplicate = duplicate_fingerprint(chat_id, text)
+        shared_duplicate = await shared_duplicate_seen(chat_id, digest)
+        if shared_duplicate is not None:
+            duplicate = shared_duplicate
     link_reasons = link_risk(text) if flags["link_reputation"] else []
     if flags["link_reputation"]:
         import re
