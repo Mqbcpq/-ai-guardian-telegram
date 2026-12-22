@@ -1,6 +1,7 @@
 import hmac
 import json
-from datetime import datetime, timezone
+import time
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Header, HTTPException, Request
 from sqlalchemy import select
@@ -11,16 +12,18 @@ from app.moderation import evaluate, report_counts
 from app.telegram import (send_message, delete_message, mute_member, get_chat_member,
                           get_chat_administrators, answer_callback)
 
+_activity = defaultdict(deque)
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
     yield
 
-app = FastAPI(title="AI Guardian", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="AI Guardian", version="0.3.0", lifespan=lifespan)
 
 @app.get("/")
 async def root():
-    return {"name": "AI Guardian", "status": "running", "version": "0.2.0"}
+    return {"name": "AI Guardian", "status": "running", "version": "0.3.0"}
 
 @app.get("/health")
 async def health():
@@ -56,6 +59,16 @@ def _panel_markup(flags):
          {"text": "گزارش ۷ روز", "callback_data": "report:7"}]
     ]}
 
+def _record_raid_event(chat_id, user_id, message_id):
+    session = SessionLocal()
+    try:
+        session.add(ModerationEvent(chat_id=str(chat_id), user_id=str(user_id),
+            message_id=str(message_id), category="spam", confidence=0.8, action="delete",
+            explanation="Anti-raid burst threshold exceeded"))
+        session.commit()
+    finally:
+        session.close()
+
 @app.post("/telegram/webhook")
 async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: str | None = Header(default=None)):
     expected = settings.telegram_webhook_secret
@@ -77,7 +90,8 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
                     try:
                         cfg = session.get(ChatSettings, str(chat_id)) or ChatSettings(chat_id=str(chat_id))
                         setattr(cfg, key, not bool(getattr(cfg, key)))
-                        session.add(cfg); session.commit()
+                        session.add(cfg)
+                        session.commit()
                         flags = {"anti_raid": cfg.anti_raid, "welcome": cfg.welcome, "smart_help": cfg.smart_help}
                     finally:
                         session.close()
@@ -86,8 +100,20 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
                 days = int(data.split(":", 1)[1])
                 report = report_counts(chat_id, days)
                 await send_message(chat_id, f"گزارش {days} روز اخیر\nتعداد رویدادها: {report['total']}\nجزئیات: {report['counts']}")
+            elif data.startswith("appeal:"):
+                appeal_id = int(data.split(":", 1)[1])
+                session = SessionLocal()
+                try:
+                    item = session.get(Appeal, appeal_id)
+                    if item and item.chat_id == str(chat_id):
+                        item.status = "reviewed"
+                        session.commit()
+                        await send_message(chat_id, f"اعتراض شماره {appeal_id} به‌عنوان بررسی‌شده ثبت شد.")
+                finally:
+                    session.close()
         else:
             await answer_callback(callback["id"], "فقط مدیران گروه می‌توانند از پنل استفاده کنند.")
+            return {"ok": True}
         await answer_callback(callback["id"])
         return {"ok": True}
 
@@ -100,7 +126,6 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
     if not chat_id or not user_id or not message_id:
         return {"ok": True}
 
-    # Welcome new members, while checking names that imitate current admins.
     new_members = message.get("new_chat_members") or []
     if new_members:
         flags = _settings(chat_id)
@@ -109,10 +134,11 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
                 await send_message(chat_id, f"به گروه خوش آمدی، {newcomer.get('first_name', 'دوست عزیز')}! برای آشنایی با قوانین از /rules استفاده کن.")
         try:
             admins = await get_chat_administrators(chat_id)
-            admin_names = {str((a.get("user") or {}).get("first_name", "")).casefold()
-                           for a in admins if (a.get("user") or {}).get("id") != (new_members[0] or {}).get("id")}
+            admin_ids = {a.get("user", {}).get("id") for a in admins}
+            admin_names = {str(a.get("user", {}).get("first_name", "")).casefold()
+                           for a in admins if a.get("user", {}).get("id") not in {n.get("id") for n in new_members}}
             for newcomer in new_members:
-                if str(newcomer.get("first_name", "")).casefold() in admin_names and newcomer.get("id") not in {a.get("user", {}).get("id") for a in admins}:
+                if newcomer.get("id") not in admin_ids and str(newcomer.get("first_name", "")).casefold() in admin_names:
                     await send_message(chat_id, "⚠️ نام عضو تازه‌وارد شبیه نام یکی از مدیران است؛ هویت او را از روی شناسه حساب بررسی کنید.")
         except Exception:
             pass
@@ -121,7 +147,7 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
     if text.startswith("/"):
         command = text.split()[0].split("@")[0].lower()
         if command in {"/help", "/start"}:
-            await send_message(chat_id, "🛡 AI Guardian v0.2\n/help راهنما | /status وضعیت | /rules قوانین\n/panel پنل مدیر | /report گزارش روزانه | /weekly گزارش هفتگی\n/appeal متن اعتراض")
+            await send_message(chat_id, "🛡 AI Guardian v0.3\n/help | /status | /rules\n/panel پنل مدیر | /report | /weekly\n/appeal متن اعتراض | /backup | /restore JSON")
         elif command == "/status":
             await send_message(chat_id, f"وضعیت: فعال\nهوش مصنوعی: {'فعال' if settings.ai_enabled else 'غیرفعال'}\nبن دائمی خودکار: غیرفعال")
         elif command == "/rules":
@@ -138,6 +164,20 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
                 await send_message(chat_id, f"گزارش {days} روز اخیر\nرویدادها: {report['total']}\nاقدامات: {report['counts']}")
             else:
                 await send_message(chat_id, "گزارش فقط برای مدیران قابل مشاهده است.")
+        elif command == "/appeals":
+            if await _admin(chat_id, user_id):
+                session = SessionLocal()
+                try:
+                    items = session.scalars(select(Appeal).where(Appeal.chat_id == str(chat_id), Appeal.status == "open").order_by(Appeal.id.desc()).limit(10)).all()
+                    if not items:
+                        await send_message(chat_id, "اعتراض بازی وجود ندارد.")
+                    for item in items:
+                        await send_message(chat_id, f"اعتراض #{item.id} از کاربر {item.user_id}: {item.message[:700]}",
+                            reply_markup={"inline_keyboard": [[{"text": "ثبت بررسی", "callback_data": f"appeal:{item.id}"}]]})
+                finally:
+                    session.close()
+            else:
+                await send_message(chat_id, "فقط مدیران دسترسی دارند.")
         elif command == "/appeal":
             appeal_text = text.partition(" ")[2].strip()
             if appeal_text:
@@ -147,19 +187,34 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
                     session.commit()
                 finally:
                     session.close()
-                await send_message(chat_id, "اعتراض ثبت شد و برای بررسی مدیران در صف قرار گرفت.")
+                await send_message(chat_id, "اعتراض ثبت شد. مدیران می‌توانند با /appeals آن را بررسی کنند.")
             else:
                 await send_message(chat_id, "برای ثبت اعتراض بنویسید: /appeal توضیح اعتراض")
         elif command == "/backup":
             if await _admin(chat_id, user_id):
-                session = SessionLocal()
-                try:
-                    cfg = session.get(ChatSettings, str(chat_id))
-                    backup = {"chat_id": str(chat_id), "anti_raid": bool(cfg.anti_raid) if cfg else True,
-                              "welcome": bool(cfg.welcome) if cfg else True, "smart_help": bool(cfg.smart_help) if cfg else True}
-                finally:
-                    session.close()
+                flags = _settings(chat_id)
+                backup = {"chat_id": str(chat_id), **flags}
                 await send_message(chat_id, "پشتیبان تنظیمات (JSON):\n" + json.dumps(backup, ensure_ascii=False))
+            else:
+                await send_message(chat_id, "فقط مدیران دسترسی دارند.")
+        elif command == "/restore":
+            if await _admin(chat_id, user_id):
+                try:
+                    data = json.loads(text.partition(" ")[2].strip())
+                    if str(data.get("chat_id")) != str(chat_id) or not all(isinstance(data.get(k), bool) for k in ("anti_raid", "welcome", "smart_help")):
+                        raise ValueError("Invalid backup")
+                    session = SessionLocal()
+                    try:
+                        cfg = session.get(ChatSettings, str(chat_id)) or ChatSettings(chat_id=str(chat_id))
+                        for key in ("anti_raid", "welcome", "smart_help"):
+                            setattr(cfg, key, data[key])
+                        session.add(cfg)
+                        session.commit()
+                    finally:
+                        session.close()
+                    await send_message(chat_id, "تنظیمات از پشتیبان بازیابی شد.")
+                except Exception:
+                    await send_message(chat_id, "فایل پشتیبان معتبر نیست. JSON خروجی /backup را بدون تغییر بعد از /restore قرار دهید.")
             else:
                 await send_message(chat_id, "فقط مدیران دسترسی دارند.")
         return {"ok": True}
@@ -176,9 +231,22 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
         await send_message(chat_id, "برای دیدن قوانین گروه /rules را بزنید.")
         return {"ok": True}
 
-    # Simple burst guard: repeated high-volume links/messages are handled by AI moderation;
-    # no punitive action is taken from a single rate signal.
-    context = ""
+    if flags["anti_raid"] and not is_admin:
+        now = time.monotonic()
+        key = (chat_id, user_id)
+        bucket = _activity[key]
+        while bucket and now - bucket[0] > 10:
+            bucket.popleft()
+        bucket.append(now)
+        if len(bucket) > 8:
+            try:
+                await delete_message(chat_id, message_id)
+                _record_raid_event(chat_id, user_id, message_id)
+                await send_message(chat_id, "⚠️ سرعت ارسال پیام غیرعادی است؛ چند لحظه مکث کنید.")
+            except Exception:
+                pass
+            return {"ok": True}
+
     reply = message.get("reply_to_message") or {}
     context = (reply.get("text") or reply.get("caption") or "")[:1200]
     verdict = await evaluate(chat_id, user_id, message_id, text, is_admin, context)
