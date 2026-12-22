@@ -9,6 +9,7 @@ from app.config import settings
 from app.db import init_db, SessionLocal
 from app.models import ChatSettings, Appeal, ModerationEvent
 from app.moderation import evaluate, report_counts
+from app.features import duplicate_fingerprint, link_risk, remember_context, image_needs_review, behavior_burst
 from app.telegram import (send_message, delete_message, mute_member, get_chat_member,
                           get_chat_administrators, answer_callback)
 
@@ -37,7 +38,7 @@ def _settings(chat_id: int):
             value = ChatSettings(chat_id=str(chat_id))
             session.add(value)
             session.commit()
-        return {"anti_raid": value.anti_raid, "welcome": value.welcome, "smart_help": value.smart_help}
+        return {key: getattr(value, key) for key in ("anti_raid","welcome","smart_help","context_memory","finglish_detection","sarcasm_detection","wave_detection","image_moderation","link_reputation","duplicate_detection","behavior_anomaly","impersonation_guard","quarantine","advanced_panel","role_permissions","ticket_appeals","analytics","custom_rules","multi_group","personalized_welcome","rules_assistant","health_monitor","simulation_mode")}
     finally:
         session.close()
 
@@ -85,14 +86,14 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
         if chat_id and await _admin(chat_id, actor.get("id", 0)):
             if data.startswith("toggle:"):
                 key = data.split(":", 1)[1]
-                if key in {"anti_raid", "welcome", "smart_help"}:
+                if key in {"anti_raid","welcome","smart_help","context_memory","finglish_detection","sarcasm_detection","wave_detection","image_moderation","link_reputation","duplicate_detection","behavior_anomaly","impersonation_guard","quarantine","advanced_panel","role_permissions","ticket_appeals","analytics","custom_rules","multi_group","personalized_welcome","rules_assistant","health_monitor","simulation_mode"}:
                     session = SessionLocal()
                     try:
                         cfg = session.get(ChatSettings, str(chat_id)) or ChatSettings(chat_id=str(chat_id))
                         setattr(cfg, key, not bool(getattr(cfg, key)))
                         session.add(cfg)
                         session.commit()
-                        flags = {"anti_raid": cfg.anti_raid, "welcome": cfg.welcome, "smart_help": cfg.smart_help}
+                        flags = {name: getattr(cfg, name) for name in ("anti_raid","welcome","smart_help","context_memory","finglish_detection","sarcasm_detection","wave_detection","image_moderation","link_reputation","duplicate_detection","behavior_anomaly","impersonation_guard","quarantine","advanced_panel","role_permissions","ticket_appeals","analytics","custom_rules","multi_group","personalized_welcome","rules_assistant","health_monitor","simulation_mode")}
                     finally:
                         session.close()
                     await send_message(chat_id, "تنظیمات پنل به‌روزرسانی شد.", reply_markup=_panel_markup(flags))
@@ -129,7 +130,7 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
     new_members = message.get("new_chat_members") or []
     if new_members:
         flags = _settings(chat_id)
-        if flags["welcome"]:
+        if flags["welcome"] and flags["personalized_welcome"]
             for newcomer in new_members:
                 await send_message(chat_id, f"به گروه خوش آمدی، {newcomer.get('first_name', 'دوست عزیز')}! برای آشنایی با قوانین از /rules استفاده کن.")
         try:
@@ -138,7 +139,7 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
             admin_names = {str(a.get("user", {}).get("first_name", "")).casefold()
                            for a in admins if a.get("user", {}).get("id") not in {n.get("id") for n in new_members}}
             for newcomer in new_members:
-                if newcomer.get("id") not in admin_ids and str(newcomer.get("first_name", "")).casefold() in admin_names:
+                if flags["impersonation_guard"] and newcomer.get("id") not in admin_ids and str(newcomer.get("first_name", "")).casefold() in admin_names:
                     await send_message(chat_id, "⚠️ نام عضو تازه‌وارد شبیه نام یکی از مدیران است؛ هویت او را از روی شناسه حساب بررسی کنید.")
         except Exception:
             pass
@@ -231,25 +232,49 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
         await send_message(chat_id, "برای دیدن قوانین گروه /rules را بزنید.")
         return {"ok": True}
 
-    if flags["anti_raid"] and not is_admin:
-        now = time.monotonic()
-        key = (chat_id, user_id)
-        bucket = _activity[key]
-        while bucket and now - bucket[0] > 10:
-            bucket.popleft()
-        bucket.append(now)
-        if len(bucket) > 8:
+    # Image detection is review-only until a vision provider is configured.
+    if flags["image_moderation"] and image_needs_review(message):
+        await send_message(chat_id, "🖼️ یک تصویر برای بررسی مدیر علامت‌گذاری شد؛ تشخیص خودکار تصویر هنوز به سرویس بینایی متصل نیست.")
+        return {"ok": True}
+
+    if flags["anti_raid"] and not is_admin and behavior_burst(chat_id, user_id, limit=8, window=10):
+        if not flags["simulation_mode"]:
             try:
                 await delete_message(chat_id, message_id)
-                _record_raid_event(chat_id, user_id, message_id)
-                await send_message(chat_id, "⚠️ سرعت ارسال پیام غیرعادی است؛ چند لحظه مکث کنید.")
+            except Exception:
+                pass
+        _record_raid_event(chat_id, user_id, message_id)
+        return {"ok": True}
+
+    duplicate = False
+    if flags["duplicate_detection"]:
+        _, duplicate = duplicate_fingerprint(chat_id, text)
+    link_reasons = link_risk(text) if flags["link_reputation"] else []
+    reply = message.get("reply_to_message") or {}
+    context = (reply.get("text") or reply.get("caption") or "")[:1200]
+    if flags["context_memory"]:
+        context = (context + "\n" + remember_context(chat_id, user_id, text))[-1800:]
+    verdict = await evaluate(chat_id, user_id, message_id, text, is_admin, context,
+                             simulation=flags["simulation_mode"])
+    if duplicate or link_reasons:
+        session = SessionLocal()
+        try:
+            session.add(ModerationEvent(chat_id=str(chat_id), user_id=str(user_id),
+                message_id=str(message_id), category="duplicate" if duplicate else "link_review",
+                confidence=0.65, action="review" if flags["simulation_mode"] else "flag",
+                explanation=str({"duplicate": duplicate, "link_review_reasons": link_reasons})[:500]))
+            session.commit()
+        finally:
+            session.close()
+        if flags["simulation_mode"]:
+            return {"ok": True}
+        if duplicate:
+            try:
+                await delete_message(chat_id, message_id)
             except Exception:
                 pass
             return {"ok": True}
 
-    reply = message.get("reply_to_message") or {}
-    context = (reply.get("text") or reply.get("caption") or "")[:1200]
-    verdict = await evaluate(chat_id, user_id, message_id, text, is_admin, context)
     action = verdict["action"]
     if action == "delete":
         try:
