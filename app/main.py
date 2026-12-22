@@ -527,22 +527,29 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
 
     action = verdict["action"]
     if action == "delete":
+        deleted = True
         try:
             await delete_message(chat_id, message_id)
         except Exception as exc:
+            deleted = False
             _event(chat_id, user_id, message_id, verdict.get("category", "moderation"), "delete_failed", type(exc).__name__)
-        await send_message(chat_id, f"⚠️ پیام به دلیل تخلف حذف شد. دسته: {verdict['category']} | اخطار {verdict.get('warnings', 0)} از {settings.warnings_before_mute}. برای اعتراض: /appeal توضیح")
+        notice = "پیام حذف شد." if deleted else "ربات نتوانست پیام را حذف کند؛ مجوز حذف پیام را بررسی کنید."
+        await send_message(chat_id, f"⚠️ {notice} دسته: {verdict['category']} | اخطار {verdict.get('warnings', 0)} از {settings.warnings_before_mute}. برای اعتراض: /appeal توضیح")
 
     elif action == "warn":
         await send_message(chat_id, f"لطفاً قوانین گروه را رعایت کنید. دسته: {verdict['category']} | اخطار: {verdict.get('warnings', 0)}", reply_to=message_id)
     elif action == "ban":
+        # A failed delete must never prevent the third-strike temporary ban.
         try:
             await delete_message(chat_id, message_id)
+        except Exception as exc:
+            _event(chat_id, user_id, message_id, "moderation", "delete_failed_before_ban", type(exc).__name__)
+        try:
             await ban_member(chat_id, user_id, settings.ban_hours)
             await send_message(chat_id, f"⛔ کاربر پس از {verdict.get('warnings', 0)} اخطار، به مدت {settings.ban_hours} ساعت از گروه محروم شد.")
         except Exception as exc:
             _event(chat_id, user_id, message_id, "moderation", "ban_failed", type(exc).__name__)
-            await send_message(chat_id, "⚠️ حذف پیام یا محرومیت ناموفق بود؛ دسترسی ادمین ربات را بررسی کنید.")
+            await send_message(chat_id, "⚠️ محرومیت ناموفق بود؛ مجوز Ban users ربات را بررسی کنید.")
     elif action == "mute":
         await _quarantine_notice(chat_id, user_id, message_id, "Repeated high-confidence moderation signals; moderator approval required.")
     return {"ok": True}
