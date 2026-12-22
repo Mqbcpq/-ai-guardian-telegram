@@ -7,7 +7,7 @@ from app.config import settings
 from app.db import init_db, SessionLocal, engine
 from app.models import ChatSettings, Appeal, ModerationEvent, CustomRule, ModeratorRole, QuarantineCase
 from app.moderation import evaluate, report_counts
-from app.features import (duplicate_fingerprint, link_risk, remember_context,
+from app.features import (duplicate_fingerprint, link_risk, extract_urls, remember_context,
                           image_needs_review, behavior_burst, finglish_hint,
                           custom_rule_match)
 from app.telegram import (send_message, delete_message, mute_member, get_chat_member,
@@ -410,9 +410,9 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
                 await send_message(chat_id, "فقط مدیران دسترسی دارند.")
         return {"ok": True}
 
-    if sender.get("is_bot") or not text.strip():
-        if message.get("photo") and _settings(chat_id)["image_moderation"]:
-            await _quarantine_notice(chat_id, user_id, message_id, "Image attachment requires human review; vision model is not connected.")
+    if sender.get("is_bot"):
+        return {"ok": True}
+    if not text.strip() and not image_needs_review(message):
         return {"ok": True}
     try:
         member = await get_chat_member(chat_id, user_id)
@@ -471,8 +471,7 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
             duplicate = shared_duplicate
     link_reasons = link_risk(text) if flags["link_reputation"] else []
     if flags["link_reputation"]:
-        import re
-        urls = re.findall(r"https?://[^\\s<>]+|www\\.[^\\s<>]+", text, re.I)[:3]
+        urls = extract_urls(text, limit=3)
         for raw_url in urls:
             checked = await check_url_reputation(raw_url if "://" in raw_url else "http://" + raw_url)
             if checked.get("verdict") == "flagged":
