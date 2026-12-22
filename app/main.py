@@ -269,7 +269,7 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
         if command in {"/help", "/start"}:
             await send_message(chat_id, "🛡 AI Guardian v0.5\n/help | /status | /rules\n/panel | /report | /weekly\n/appeal متن | /appeals\n/rule_add عبارت | /rule_list | /rule_remove شناسه\n/mod_grant شناسه reviewer|moderator | /mod_revoke شناسه\n/backup | /restore JSON")
         elif command == "/status":
-            await send_message(chat_id, f"وضعیت: فعال\nهوش مصنوعی: {'فعال' if settings.ai_enabled else 'غیرفعال'}\nبن دائمی خودکار: غیرفعال")
+            await send_message(chat_id, f"وضعیت: فعال\nهوش مصنوعی: {'فعال' if settings.ai_enabled else 'غیرفعال'}\nبن موقت پس از {settings.warnings_before_mute} اخطار: {settings.ban_hours} ساعت")
         elif command == "/rules":
             session = SessionLocal()
             try:
@@ -277,7 +277,7 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
                 custom = "\n".join(f"• {r.phrase}" for r in rules[:20])
             finally:
                 session.close()
-            await send_message(chat_id, "قوانین پایه: اسپم و کلاهبرداری ممنوع؛ شوخی و اختلاف نظر معمولی تخلف نیست.\nقوانین گروه:\n" + (custom or "هنوز قانون سفارشی ثبت نشده است."))
+            await send_message(chat_id, "قوانین پایه: فحاشی، توهین هدفمند، اسپم و کلاهبرداری ممنوع؛ شوخی و اختلاف نظر معمولی تخلف نیست.\nقوانین گروه:\n" + (custom or "هنوز قانون سفارشی ثبت نشده است."))
         elif command == "/panel":
             if await _admin(chat_id, user_id):
                 await send_message(chat_id, "پنل مدیریت AI Guardian", reply_markup=_panel_markup(_settings(chat_id)))
@@ -527,9 +527,10 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
     if action == "delete":
         try:
             await delete_message(chat_id, message_id)
-            await send_message(chat_id, f"پیام طبق قوانین گروه حذف شد. دسته: {verdict['category']}. برای اعتراض /appeal را بزنید.")
-        except Exception:
-            pass
+        except Exception as exc:
+            _event(chat_id, user_id, message_id, verdict.get("category", "moderation"), "delete_failed", type(exc).__name__)
+        await send_message(chat_id, f"⚠️ پیام به دلیل تخلف حذف شد. دسته: {verdict['category']} | اخطار {verdict.get('warnings', 0)} از {settings.warnings_before_mute}. برای اعتراض: /appeal توضیح")
+
     elif action == "warn":
         await send_message(chat_id, f"لطفاً قوانین گروه را رعایت کنید. دسته: {verdict['category']} | اخطار: {verdict.get('warnings', 0)}", reply_to=message_id)
     elif action == "ban":
