@@ -60,9 +60,13 @@ async def health():
         with engine.connect() as connection:
             connection.exec_driver_sql("SELECT 1")
         cache = await cache_client()
+        redis_status = "ok" if cache else ("not_configured" if not settings.redis_url else "unavailable")
         if cache is not None:
             await cache.aclose()
-        return {"status": "ok", "database": "ok", "redis": "ok" if cache else ("not_configured" if not settings.redis_url else "unavailable")}
+        if settings.redis_url and redis_status == "unavailable":
+            await send_outage_alert("AI Guardian health check degraded: configured Redis is unavailable")
+            raise HTTPException(status_code=503, detail={"database": "ok", "redis": "unavailable"})
+        return {"status": "ok", "database": "ok", "redis": redis_status}
     except Exception:
         await send_outage_alert("AI Guardian health check failed: database unavailable")
         raise HTTPException(status_code=503, detail="database unavailable")
@@ -391,21 +395,31 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
             if await _admin(chat_id, user_id):
                 try:
                     data = json.loads(args)
-                    if str(data.get("chat_id")) != str(chat_id) or not isinstance(data.get("flags"), dict):
+                    if not isinstance(data, dict):
                         raise ValueError("invalid backup")
-                    if any(key not in FEATURES or not isinstance(value, bool) for key, value in data["flags"].items()):
+                    flags = data.get("flags")
+                    rules = data.get("rules", [])
+                    if str(data.get("chat_id")) != str(chat_id) or not isinstance(flags, dict):
+                        raise ValueError("backup belongs to another group or has invalid flags")
+                    if any(key not in FEATURES or not isinstance(value, bool) for key, value in flags.items()):
                         raise ValueError("invalid flags")
+                    if not isinstance(rules, list) or len(rules) > 100:
+                        raise ValueError("invalid rules")
+                    if any(not isinstance(phrase, str) or not phrase.strip() or len(phrase) > 180 for phrase in rules):
+                        raise ValueError("invalid rule entry")
                     session = SessionLocal()
                     try:
                         cfg = session.get(ChatSettings, str(chat_id)) or ChatSettings(chat_id=str(chat_id))
-                        for key, value in data["flags"].items():
+                        for key, value in flags.items():
                             setattr(cfg, key, value)
                         session.add(cfg)
                         session.query(CustomRule).filter(CustomRule.chat_id == str(chat_id)).delete()
-                        for phrase in data.get("rules", [])[:100]:
-                            if isinstance(phrase, str) and phrase.strip():
-                                session.add(CustomRule(chat_id=str(chat_id), phrase=phrase[:180], created_by=str(user_id)))
+                        for phrase in rules:
+                            session.add(CustomRule(chat_id=str(chat_id), phrase=phrase, created_by=str(user_id)))
                         session.commit()
+                    except Exception:
+                        session.rollback()
+                        raise
                     finally:
                         session.close()
                     await send_message(chat_id, "تنظیمات و قوانین پشتیبان بازیابی شدند.")
