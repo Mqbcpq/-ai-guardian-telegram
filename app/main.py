@@ -477,8 +477,6 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
             checked = await check_url_reputation(raw_url if "://" in raw_url else "http://" + raw_url)
             if checked.get("verdict") == "flagged":
                 link_reasons.append("live_reputation_flagged")
-            elif not checked.get("configured"):
-                link_reasons.append("live_reputation_unconfigured")
     reply = message.get("reply_to_message") or {}
     context = (reply.get("text") or reply.get("caption") or "")[:1200]
     if flags["context_memory"]:
