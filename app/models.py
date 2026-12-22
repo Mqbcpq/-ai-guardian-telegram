@@ -34,6 +34,27 @@ class ChatSettings(Base):
     welcome: Mapped[bool] = mapped_column(Boolean, default=True)
     smart_help: Mapped[bool] = mapped_column(Boolean, default=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    # Optional feature switches; simulation mode is enabled by default.
+    context_memory: Mapped[bool] = mapped_column(Boolean, default=True)
+    finglish_detection: Mapped[bool] = mapped_column(Boolean, default=True)
+    sarcasm_detection: Mapped[bool] = mapped_column(Boolean, default=True)
+    wave_detection: Mapped[bool] = mapped_column(Boolean, default=True)
+    image_moderation: Mapped[bool] = mapped_column(Boolean, default=False)
+    link_reputation: Mapped[bool] = mapped_column(Boolean, default=True)
+    duplicate_detection: Mapped[bool] = mapped_column(Boolean, default=True)
+    behavior_anomaly: Mapped[bool] = mapped_column(Boolean, default=True)
+    impersonation_guard: Mapped[bool] = mapped_column(Boolean, default=True)
+    quarantine: Mapped[bool] = mapped_column(Boolean, default=True)
+    advanced_panel: Mapped[bool] = mapped_column(Boolean, default=True)
+    role_permissions: Mapped[bool] = mapped_column(Boolean, default=True)
+    ticket_appeals: Mapped[bool] = mapped_column(Boolean, default=True)
+    analytics: Mapped[bool] = mapped_column(Boolean, default=True)
+    custom_rules: Mapped[bool] = mapped_column(Boolean, default=True)
+    multi_group: Mapped[bool] = mapped_column(Boolean, default=True)
+    personalized_welcome: Mapped[bool] = mapped_column(Boolean, default=True)
+    rules_assistant: Mapped[bool] = mapped_column(Boolean, default=True)
+    health_monitor: Mapped[bool] = mapped_column(Boolean, default=True)
+    simulation_mode: Mapped[bool] = mapped_column(Boolean, default=True)
 
 class Appeal(Base):
     __tablename__ = "appeals"
