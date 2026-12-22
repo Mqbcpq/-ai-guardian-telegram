@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     delete_threshold: float = 0.86
     mute_threshold: float = 0.94
     warnings_before_mute: int = 3
+    ban_hours: int = 24
     mute_minutes: int = 10
     max_message_chars: int = 3500
 
