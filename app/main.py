@@ -5,7 +5,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from sqlalchemy import select
 from app.config import settings
 from app.db import init_db, SessionLocal, engine
-from app.models import ChatSettings, Appeal, ModerationEvent, CustomRule, ModeratorRole, QuarantineCase
+from app.models import ChatSettings, Appeal, ModerationEvent, CustomRule, ModeratorRole, QuarantineCase, MemberState
 from app.moderation import evaluate, report_counts
 from app.features import (duplicate_fingerprint, link_risk, extract_urls, remember_context,
                           image_needs_review, behavior_burst, finglish_hint,
@@ -140,6 +140,41 @@ def _event(chat_id, user_id, message_id, category, action, explanation, confiden
         session.commit()
     finally:
         session.close()
+
+async def _auto_remove_and_warn(chat_id, user_id, message_id, category, reason):
+    """Remove a confirmed text violation, count a warning, and apply the configured third-strike ban."""
+    try:
+        await delete_message(chat_id, message_id)
+        deleted = True
+    except Exception as exc:
+        deleted = False
+        _event(chat_id, user_id, message_id, category, "delete_failed", type(exc).__name__)
+    session = SessionLocal()
+    try:
+        state = session.scalar(select(MemberState).where(
+            MemberState.chat_id == str(chat_id), MemberState.user_id == str(user_id)))
+        if state is None:
+            state = MemberState(chat_id=str(chat_id), user_id=str(user_id), warnings=1)
+            session.add(state)
+        else:
+            state.warnings += 1
+        warnings = state.warnings
+        session.add(ModerationEvent(chat_id=str(chat_id), user_id=str(user_id),
+            message_id=str(message_id), category=category, confidence=0.9,
+            action="delete_warn", explanation=str(reason)[:500]))
+        session.commit()
+    finally:
+        session.close()
+    if warnings >= settings.warnings_before_mute:
+        try:
+            await ban_member(chat_id, user_id, settings.ban_hours)
+            await send_message(chat_id, f"⛔ پس از {warnings} اخطار، کاربر برای {settings.ban_hours} ساعت محروم شد.")
+        except Exception as exc:
+            _event(chat_id, user_id, message_id, category, "ban_failed", type(exc).__name__)
+            await send_message(chat_id, f"⚠️ پیام {'حذف شد' if deleted else 'حذف نشد'}. اخطار {warnings} ثبت شد؛ بن ناموفق بود، مجوز Ban users را بررسی کنید.")
+    else:
+        status = "پیام حذف شد" if deleted else "حذف پیام ناموفق بود؛ مجوز Delete messages را بررسی کنید"
+        await send_message(chat_id, f"⚠️ {status}. اخطار {warnings} از {settings.warnings_before_mute} ثبت شد.")
 
 async def _quarantine_notice(chat_id, user_id, message_id, reason):
     session = SessionLocal()
@@ -488,10 +523,9 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
         session.close()
     matched_rule = custom_rule_match(text, phrases) if flags["custom_rules"] else None
     if matched_rule:
-        _event(chat_id, user_id, message_id, "custom_rule", "review", f"Matched custom phrase: {matched_rule}")
-        if flags["simulation_mode"]:
-            return {"ok": True}
-        await _quarantine_notice(chat_id, user_id, message_id, f"Matched group rule: {matched_rule}")
+        _event(chat_id, user_id, message_id, "custom_rule", "flag", f"Matched custom phrase: {matched_rule}")
+        if not flags["simulation_mode"]:
+            await _auto_remove_and_warn(chat_id, user_id, message_id, "custom_rule", f"Matched group rule: {matched_rule}")
         return {"ok": True}
 
     duplicate = False
@@ -521,9 +555,10 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
                {"duplicate":duplicate, "link_review_reasons":link_reasons})
         if flags["simulation_mode"]:
             return {"ok": True}
-        if flags["quarantine"]:
-            await _quarantine_notice(chat_id, user_id, message_id, f"Duplicate/link signal: {link_reasons}")
-            return {"ok": True}
+        await _auto_remove_and_warn(chat_id, user_id, message_id,
+            "duplicate" if duplicate else "suspicious_link",
+            f"Duplicate/link signal: {link_reasons}")
+        return {"ok": True}
 
     action = verdict["action"]
     if action == "delete":
