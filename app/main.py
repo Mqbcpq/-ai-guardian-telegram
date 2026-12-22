@@ -5,13 +5,13 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from sqlalchemy import select
 from app.config import settings
 from app.db import init_db, SessionLocal, engine
-from app.models import ChatSettings, Appeal, ModerationEvent, CustomRule, ModeratorRole, QuarantineCase
+from app.models import ChatSettings, Appeal, ModerationEvent, CustomRule, ModeratorRole, QuarantineCase, MemberState
 from app.moderation import evaluate, report_counts
-from app.features import (duplicate_fingerprint, link_risk, remember_context,
+from app.features import (duplicate_fingerprint, link_risk, extract_urls, remember_context,
                           image_needs_review, behavior_burst, finglish_hint,
                           custom_rule_match)
-from app.telegram import (send_message, delete_message, mute_member, get_chat_member,
-                          get_chat_administrators, answer_callback)
+from app.telegram import (send_message, delete_message, mute_member, ban_member, get_chat_member,
+                          get_chat_administrators, answer_callback, register_webhook)
 from app.integrations import check_url_reputation, inspect_telegram_photo, send_outage_alert, cache_client, shared_duplicate_seen
 from app.scheduler import start_scheduler, stop_scheduler
 
@@ -26,6 +26,16 @@ FEATURES = (
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    if settings.telegram_bot_token and settings.telegram_webhook_secret:
+        base_url = settings.public_base_url.rstrip("/") or "https://ai-guardian-telegram.onrender.com"
+        try:
+            await register_webhook(f"{base_url}/telegram/webhook", settings.telegram_webhook_secret)
+            print("Telegram webhook registered.")
+        except Exception as exc:
+            # Keep the health endpoint available so configuration/API errors are diagnosable.
+            print(f"Telegram webhook registration failed: {type(exc).__name__}: {exc}")
+    else:
+        print("Telegram webhook not registered: bot token or webhook secret is missing.")
     start_scheduler()
     yield
     stop_scheduler()
@@ -60,9 +70,13 @@ async def health():
         with engine.connect() as connection:
             connection.exec_driver_sql("SELECT 1")
         cache = await cache_client()
+        redis_status = "ok" if cache else ("not_configured" if not settings.redis_url else "unavailable")
         if cache is not None:
             await cache.aclose()
-        return {"status": "ok", "database": "ok", "redis": "ok" if cache else ("not_configured" if not settings.redis_url else "unavailable")}
+        if settings.redis_url and redis_status == "unavailable":
+            await send_outage_alert("AI Guardian health check degraded: configured Redis is unavailable")
+            raise HTTPException(status_code=503, detail={"database": "ok", "redis": "unavailable"})
+        return {"status": "ok", "database": "ok", "redis": redis_status}
     except Exception:
         await send_outage_alert("AI Guardian health check failed: database unavailable")
         raise HTTPException(status_code=503, detail="database unavailable")
@@ -126,6 +140,41 @@ def _event(chat_id, user_id, message_id, category, action, explanation, confiden
         session.commit()
     finally:
         session.close()
+
+async def _auto_remove_and_warn(chat_id, user_id, message_id, category, reason):
+    """Remove a confirmed text violation, count a warning, and apply the configured third-strike ban."""
+    try:
+        await delete_message(chat_id, message_id)
+        deleted = True
+    except Exception as exc:
+        deleted = False
+        _event(chat_id, user_id, message_id, category, "delete_failed", type(exc).__name__)
+    session = SessionLocal()
+    try:
+        state = session.scalar(select(MemberState).where(
+            MemberState.chat_id == str(chat_id), MemberState.user_id == str(user_id)))
+        if state is None:
+            state = MemberState(chat_id=str(chat_id), user_id=str(user_id), warnings=1)
+            session.add(state)
+        else:
+            state.warnings += 1
+        warnings = state.warnings
+        session.add(ModerationEvent(chat_id=str(chat_id), user_id=str(user_id),
+            message_id=str(message_id), category=category, confidence=0.9,
+            action="delete_warn", explanation=str(reason)[:500]))
+        session.commit()
+    finally:
+        session.close()
+    if warnings >= settings.warnings_before_mute:
+        try:
+            await ban_member(chat_id, user_id, settings.ban_hours)
+            await send_message(chat_id, f"⛔ پس از {warnings} اخطار، کاربر برای {settings.ban_hours} ساعت محروم شد.")
+        except Exception as exc:
+            _event(chat_id, user_id, message_id, category, "ban_failed", type(exc).__name__)
+            await send_message(chat_id, f"⚠️ پیام {'حذف شد' if deleted else 'حذف نشد'}. اخطار {warnings} ثبت شد؛ بن ناموفق بود، مجوز Ban users را بررسی کنید.")
+    else:
+        status = "پیام حذف شد" if deleted else "حذف پیام ناموفق بود؛ مجوز Delete messages را بررسی کنید"
+        await send_message(chat_id, f"⚠️ {status}. اخطار {warnings} از {settings.warnings_before_mute} ثبت شد.")
 
 async def _quarantine_notice(chat_id, user_id, message_id, reason):
     session = SessionLocal()
@@ -200,6 +249,11 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
                     await answer_callback(callback["id"], "این مورد قبلاً بررسی شده یا وجود ندارد.")
                     return {"ok": True}
                 if decision == "restrict":
+                    # Reviewers may triage cases, but only a real Telegram group
+                    # administrator may approve a restriction.
+                    if not await _admin(chat_id, user_id):
+                        await answer_callback(callback["id"], "اعمال محدودیت فقط با تأیید مدیر اصلی مجاز است.")
+                        return {"ok": True}
                     try:
                         await mute_member(chat_id, int(case.user_id), settings.mute_minutes)
                         case.status = "restricted_by_admin"
@@ -250,7 +304,9 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
         if command in {"/help", "/start"}:
             await send_message(chat_id, "🛡 AI Guardian v0.5\n/help | /status | /rules\n/panel | /report | /weekly\n/appeal متن | /appeals\n/rule_add عبارت | /rule_list | /rule_remove شناسه\n/mod_grant شناسه reviewer|moderator | /mod_revoke شناسه\n/backup | /restore JSON")
         elif command == "/status":
-            await send_message(chat_id, f"وضعیت: فعال\nهوش مصنوعی: {'فعال' if settings.ai_enabled else 'غیرفعال'}\nبن دائمی خودکار: غیرفعال")
+            flags = _settings(chat_id)
+            mode = "آزمایشی (اقدام واقعی انجام نمی‌شود)" if flags["simulation_mode"] else "عملیاتی (حذف و اخطار فعال است)"
+            await send_message(chat_id, f"وضعیت: فعال\nهوش مصنوعی: {'فعال' if settings.ai_enabled else 'غیرفعال'}\nحالت نظارت: {mode}\nبن موقت پس از {settings.warnings_before_mute} اخطار: {settings.ban_hours} ساعت")
         elif command == "/rules":
             session = SessionLocal()
             try:
@@ -258,7 +314,7 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
                 custom = "\n".join(f"• {r.phrase}" for r in rules[:20])
             finally:
                 session.close()
-            await send_message(chat_id, "قوانین پایه: اسپم و کلاهبرداری ممنوع؛ شوخی و اختلاف نظر معمولی تخلف نیست.\nقوانین گروه:\n" + (custom or "هنوز قانون سفارشی ثبت نشده است."))
+            await send_message(chat_id, "قوانین پایه: فحاشی، توهین هدفمند، اسپم و کلاهبرداری ممنوع؛ شوخی و اختلاف نظر معمولی تخلف نیست.\nقوانین گروه:\n" + (custom or "هنوز قانون سفارشی ثبت نشده است."))
         elif command == "/panel":
             if await _admin(chat_id, user_id):
                 await send_message(chat_id, "پنل مدیریت AI Guardian", reply_markup=_panel_markup(_settings(chat_id)))
@@ -386,21 +442,31 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
             if await _admin(chat_id, user_id):
                 try:
                     data = json.loads(args)
-                    if str(data.get("chat_id")) != str(chat_id) or not isinstance(data.get("flags"), dict):
+                    if not isinstance(data, dict):
                         raise ValueError("invalid backup")
-                    if any(key not in FEATURES or not isinstance(value, bool) for key, value in data["flags"].items()):
+                    flags = data.get("flags")
+                    rules = data.get("rules", [])
+                    if str(data.get("chat_id")) != str(chat_id) or not isinstance(flags, dict):
+                        raise ValueError("backup belongs to another group or has invalid flags")
+                    if any(key not in FEATURES or not isinstance(value, bool) for key, value in flags.items()):
                         raise ValueError("invalid flags")
+                    if not isinstance(rules, list) or len(rules) > 100:
+                        raise ValueError("invalid rules")
+                    if any(not isinstance(phrase, str) or not phrase.strip() or len(phrase) > 180 for phrase in rules):
+                        raise ValueError("invalid rule entry")
                     session = SessionLocal()
                     try:
                         cfg = session.get(ChatSettings, str(chat_id)) or ChatSettings(chat_id=str(chat_id))
-                        for key, value in data["flags"].items():
+                        for key, value in flags.items():
                             setattr(cfg, key, value)
                         session.add(cfg)
                         session.query(CustomRule).filter(CustomRule.chat_id == str(chat_id)).delete()
-                        for phrase in data.get("rules", [])[:100]:
-                            if isinstance(phrase, str) and phrase.strip():
-                                session.add(CustomRule(chat_id=str(chat_id), phrase=phrase[:180], created_by=str(user_id)))
+                        for phrase in rules:
+                            session.add(CustomRule(chat_id=str(chat_id), phrase=phrase, created_by=str(user_id)))
                         session.commit()
+                    except Exception:
+                        session.rollback()
+                        raise
                     finally:
                         session.close()
                     await send_message(chat_id, "تنظیمات و قوانین پشتیبان بازیابی شدند.")
@@ -410,9 +476,9 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
                 await send_message(chat_id, "فقط مدیران دسترسی دارند.")
         return {"ok": True}
 
-    if sender.get("is_bot") or not text.strip():
-        if message.get("photo") and _settings(chat_id)["image_moderation"]:
-            await _quarantine_notice(chat_id, user_id, message_id, "Image attachment requires human review; vision model is not connected.")
+    if sender.get("is_bot"):
+        return {"ok": True}
+    if not text.strip() and not image_needs_review(message):
         return {"ok": True}
     try:
         member = await get_chat_member(chat_id, user_id)
@@ -457,10 +523,9 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
         session.close()
     matched_rule = custom_rule_match(text, phrases) if flags["custom_rules"] else None
     if matched_rule:
-        _event(chat_id, user_id, message_id, "custom_rule", "review", f"Matched custom phrase: {matched_rule}")
-        if flags["simulation_mode"]:
-            return {"ok": True}
-        await _quarantine_notice(chat_id, user_id, message_id, f"Matched group rule: {matched_rule}")
+        _event(chat_id, user_id, message_id, "custom_rule", "flag", f"Matched custom phrase: {matched_rule}")
+        if not flags["simulation_mode"]:
+            await _auto_remove_and_warn(chat_id, user_id, message_id, "custom_rule", f"Matched group rule: {matched_rule}")
         return {"ok": True}
 
     duplicate = False
@@ -471,8 +536,7 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
             duplicate = shared_duplicate
     link_reasons = link_risk(text) if flags["link_reputation"] else []
     if flags["link_reputation"]:
-        import re
-        urls = re.findall(r"https?://[^\\s<>]+|www\\.[^\\s<>]+", text, re.I)[:3]
+        urls = extract_urls(text, limit=3)
         for raw_url in urls:
             checked = await check_url_reputation(raw_url if "://" in raw_url else "http://" + raw_url)
             if checked.get("verdict") == "flagged":
@@ -491,19 +555,36 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
                {"duplicate":duplicate, "link_review_reasons":link_reasons})
         if flags["simulation_mode"]:
             return {"ok": True}
-        if flags["quarantine"]:
-            await _quarantine_notice(chat_id, user_id, message_id, f"Duplicate/link signal: {link_reasons}")
-            return {"ok": True}
+        await _auto_remove_and_warn(chat_id, user_id, message_id,
+            "duplicate" if duplicate else "suspicious_link",
+            f"Duplicate/link signal: {link_reasons}")
+        return {"ok": True}
 
     action = verdict["action"]
     if action == "delete":
+        deleted = True
         try:
             await delete_message(chat_id, message_id)
-            await send_message(chat_id, f"پیام طبق قوانین گروه حذف شد. دسته: {verdict['category']}. برای اعتراض /appeal را بزنید.")
-        except Exception:
-            pass
+        except Exception as exc:
+            deleted = False
+            _event(chat_id, user_id, message_id, verdict.get("category", "moderation"), "delete_failed", type(exc).__name__)
+        notice = "پیام حذف شد." if deleted else "ربات نتوانست پیام را حذف کند؛ مجوز حذف پیام را بررسی کنید."
+        await send_message(chat_id, f"⚠️ {notice} دسته: {verdict['category']} | اخطار {verdict.get('warnings', 0)} از {settings.warnings_before_mute}. برای اعتراض: /appeal توضیح")
+
     elif action == "warn":
         await send_message(chat_id, f"لطفاً قوانین گروه را رعایت کنید. دسته: {verdict['category']} | اخطار: {verdict.get('warnings', 0)}", reply_to=message_id)
+    elif action == "ban":
+        # A failed delete must never prevent the third-strike temporary ban.
+        try:
+            await delete_message(chat_id, message_id)
+        except Exception as exc:
+            _event(chat_id, user_id, message_id, "moderation", "delete_failed_before_ban", type(exc).__name__)
+        try:
+            await ban_member(chat_id, user_id, settings.ban_hours)
+            await send_message(chat_id, f"⛔ کاربر پس از {verdict.get('warnings', 0)} اخطار، به مدت {settings.ban_hours} ساعت از گروه محروم شد.")
+        except Exception as exc:
+            _event(chat_id, user_id, message_id, "moderation", "ban_failed", type(exc).__name__)
+            await send_message(chat_id, "⚠️ محرومیت ناموفق بود؛ مجوز Ban users ربات را بررسی کنید.")
     elif action == "mute":
         await _quarantine_notice(chat_id, user_id, message_id, "Repeated high-confidence moderation signals; moderator approval required.")
     return {"ok": True}

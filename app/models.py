@@ -34,7 +34,7 @@ class ChatSettings(Base):
     welcome: Mapped[bool] = mapped_column(Boolean, default=True)
     smart_help: Mapped[bool] = mapped_column(Boolean, default=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-    # Optional feature switches; simulation mode is enabled by default.
+    # Optional feature switches; live moderation is the default for new groups.
     context_memory: Mapped[bool] = mapped_column(Boolean, default=True)
     finglish_detection: Mapped[bool] = mapped_column(Boolean, default=True)
     sarcasm_detection: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -54,7 +54,7 @@ class ChatSettings(Base):
     personalized_welcome: Mapped[bool] = mapped_column(Boolean, default=True)
     rules_assistant: Mapped[bool] = mapped_column(Boolean, default=True)
     health_monitor: Mapped[bool] = mapped_column(Boolean, default=True)
-    simulation_mode: Mapped[bool] = mapped_column(Boolean, default=True)
+    simulation_mode: Mapped[bool] = mapped_column(Boolean, default=False)
 
 class Appeal(Base):
     __tablename__ = "appeals"

@@ -45,10 +45,15 @@ def finglish_hint(value: str) -> bool:
                "mamnoon", "farsi", "dari", "baba", "chera", "chi", "khodafez"}
     return bool(words) and sum(w in markers for w in words) >= 1
 
+def extract_urls(value: str, limit: int = 3) -> list[str]:
+    """Extract HTTP(S) and www URLs without consuming trailing whitespace."""
+    return re.findall(r"https?://[^\s<>]+|www\.[^\s<>]+", value or "", re.I)[:max(0, limit)]
+
+
 def link_risk(value: str) -> list[str]:
     """Return review reasons for URLs; this is not a live reputation lookup."""
     reasons = []
-    for raw in re.findall(r"https?://[^\s<>]+|www\.[^\s<>]+", value or "", re.I):
+    for raw in extract_urls(value, limit=100):
         url = raw if "://" in raw else "http://" + raw
         try:
             host = (urlparse(url).hostname or "").casefold().rstrip(".")

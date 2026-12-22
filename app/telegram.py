@@ -14,6 +14,11 @@ async def call(method: str, payload: dict):
             raise RuntimeError(data.get("description", "Telegram API error"))
         return data.get("result")
 
+async def register_webhook(url: str, secret_token: str):
+    """Register this app's Telegram webhook using the configured shared secret."""
+    return await call("setWebhook", {"url": url, "secret_token": secret_token})
+
+
 async def send_message(chat_id: int, text: str, reply_to: int | None = None, reply_markup: dict | None = None):
     payload = {"chat_id": chat_id, "text": text}
     if reply_to:
@@ -37,6 +42,14 @@ async def mute_member(chat_id: int, user_id: int, minutes: int):
         "can_add_web_page_previews": False}
     return await call("restrictChatMember", {"chat_id": chat_id, "user_id": user_id,
         "permissions": permissions, "until_date": until})
+
+async def ban_member(chat_id: int, user_id: int, hours: int = 24):
+    """Temporarily ban a member; Telegram lifts the ban at until_date."""
+    from datetime import datetime, timezone, timedelta
+    until = int((datetime.now(timezone.utc) + timedelta(hours=hours)).timestamp())
+    return await call("banChatMember", {"chat_id": chat_id, "user_id": user_id,
+        "until_date": until, "revoke_messages": False})
+
 
 async def get_chat_member(chat_id: int, user_id: int):
     return await call("getChatMember", {"chat_id": chat_id, "user_id": user_id})

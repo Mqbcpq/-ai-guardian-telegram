@@ -17,10 +17,15 @@ async def evaluate(chat_id: int, user_id: int, message_id: int, text: str, is_ad
     tone = result.get("tone", "unclear")
     action = "allow"
     # Joking/unclear tone lowers the chance of false-positive harassment action.
-    if category in {"spam", "suspicious_link", "scam"} and confidence >= settings.delete_threshold:
+    if category == "profanity" and confidence >= settings.warn_threshold:
+        # Clear abusive profanity is removed immediately and also counts as a warning.
+        action = "delete"
+    elif category == "harassment" and confidence >= settings.delete_threshold:
+        action = "delete"
+    elif category in {"spam", "suspicious_link", "scam"} and confidence >= settings.delete_threshold:
         action = "delete"
     elif category in {"harassment", "threat"} and confidence >= settings.warn_threshold:
-        action = "warn" if tone in {"joking", "unclear"} else "warn"
+        action = "warn"
     elif confidence >= settings.warn_threshold and category != "none":
         action = "warn"
 
@@ -31,8 +36,8 @@ async def evaluate(chat_id: int, user_id: int, message_id: int, text: str, is_ad
         current_warnings = state.warnings if state is not None else 0
         proposed_warnings = current_warnings + (1 if action in {"warn", "delete"} else 0)
         risk_score = min(100, proposed_warnings * 20 + (20 if category in {"threat", "scam"} else 0))
-        if proposed_warnings >= settings.warnings_before_mute and confidence >= settings.mute_threshold:
-            action = "mute"
+        if proposed_warnings >= settings.warnings_before_mute and confidence >= settings.warn_threshold:
+            action = "ban"
         # Simulation must not mutate warning counters; otherwise dry-runs can later
         # cause an unexpected mute after simulation is switched off.
         if not simulation:
