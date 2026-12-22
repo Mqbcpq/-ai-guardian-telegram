@@ -49,3 +49,17 @@ async def send_outage_alert(message: str) -> bool:
             response.raise_for_status()
         return True
     except Exception: return False
+
+async def inspect_telegram_photo(file_id: str) -> dict:
+    if not (settings.vision_api_key and settings.vision_base_url and settings.vision_model):
+        return {"configured": False, "verdict": "review", "reason": "vision_provider_not_configured"}
+    if not settings.telegram_bot_token:
+        return {"configured": True, "verdict": "review", "reason": "telegram_not_configured"}
+    async with httpx.AsyncClient(timeout=20) as client:
+        meta = await client.get("https://api.telegram.org/bot" + settings.telegram_bot_token + "/getFile", params={"file_id": file_id})
+        meta.raise_for_status()
+        path = meta.json()["result"]["file_path"]
+        image_response = await client.get("https://api.telegram.org/file/bot" + settings.telegram_bot_token + "/" + path)
+        image_response.raise_for_status()
+        mime = image_response.headers.get("content-type", "image/jpeg").split(";")[0]
+        return await inspect_image_bytes(image_response.content, mime)
