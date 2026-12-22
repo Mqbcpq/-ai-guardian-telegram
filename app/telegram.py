@@ -14,6 +14,11 @@ async def call(method: str, payload: dict):
             raise RuntimeError(data.get("description", "Telegram API error"))
         return data.get("result")
 
+async def register_webhook(url: str, secret_token: str):
+    """Register this app's Telegram webhook using the configured shared secret."""
+    return await call("setWebhook", {"url": url, "secret_token": secret_token})
+
+
 async def send_message(chat_id: int, text: str, reply_to: int | None = None, reply_markup: dict | None = None):
     payload = {"chat_id": chat_id, "text": text}
     if reply_to:
