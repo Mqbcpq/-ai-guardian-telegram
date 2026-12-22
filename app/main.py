@@ -1,34 +1,45 @@
 import hmac
 import json
-import time
-from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Header, HTTPException, Request
 from sqlalchemy import select
 from app.config import settings
-from app.db import init_db, SessionLocal
-from app.models import ChatSettings, Appeal, ModerationEvent
+from app.db import init_db, SessionLocal, engine
+from app.models import ChatSettings, Appeal, ModerationEvent, CustomRule, ModeratorRole, QuarantineCase
 from app.moderation import evaluate, report_counts
-from app.features import duplicate_fingerprint, link_risk, remember_context, image_needs_review, behavior_burst
+from app.features import (duplicate_fingerprint, link_risk, remember_context,
+                          image_needs_review, behavior_burst, finglish_hint,
+                          custom_rule_match)
 from app.telegram import (send_message, delete_message, mute_member, get_chat_member,
                           get_chat_administrators, answer_callback)
 
-_activity = defaultdict(deque)
+FEATURES = (
+    "anti_raid", "welcome", "smart_help", "context_memory", "finglish_detection",
+    "sarcasm_detection", "wave_detection", "image_moderation", "link_reputation",
+    "duplicate_detection", "behavior_anomaly", "impersonation_guard", "quarantine",
+    "advanced_panel", "role_permissions", "ticket_appeals", "analytics", "custom_rules",
+    "multi_group", "personalized_welcome", "rules_assistant", "health_monitor", "simulation_mode"
+)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
     yield
 
-app = FastAPI(title="AI Guardian", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="AI Guardian", version="0.5.0", lifespan=lifespan)
 
 @app.get("/")
 async def root():
-    return {"name": "AI Guardian", "status": "running", "version": "0.3.0"}
+    return {"name": "AI Guardian", "status": "running", "version": "0.5.0"}
 
 @app.get("/health")
 async def health():
-    return {"status": "ok"}
+    try:
+        with engine.connect() as connection:
+            connection.exec_driver_sql("SELECT 1")
+        return {"status": "ok", "database": "ok"}
+    except Exception:
+        raise HTTPException(status_code=503, detail="database unavailable")
 
 def _settings(chat_id: int):
     session = SessionLocal()
@@ -38,7 +49,7 @@ def _settings(chat_id: int):
             value = ChatSettings(chat_id=str(chat_id))
             session.add(value)
             session.commit()
-        return {key: getattr(value, key) for key in ("anti_raid","welcome","smart_help","context_memory","finglish_detection","sarcasm_detection","wave_detection","image_moderation","link_reputation","duplicate_detection","behavior_anomaly","impersonation_guard","quarantine","advanced_panel","role_permissions","ticket_appeals","analytics","custom_rules","multi_group","personalized_welcome","rules_assistant","health_monitor","simulation_mode")}
+        return {key: bool(getattr(value, key)) for key in FEATURES}
     finally:
         session.close()
 
@@ -51,38 +62,60 @@ async def _admin(chat_id: int, user_id: int):
     except Exception:
         return False
 
+async def _can_review(chat_id: int, user_id: int):
+    if await _admin(chat_id, user_id):
+        return True
+    session = SessionLocal()
+    try:
+        role = session.scalar(select(ModeratorRole).where(
+            ModeratorRole.chat_id == str(chat_id), ModeratorRole.user_id == str(user_id)))
+        return bool(role and role.role in {"reviewer", "moderator"})
+    finally:
+        session.close()
+
 def _panel_markup(flags):
-    names = [
-        ("anti_raid", "ضدحمله"), ("welcome", "خوشامدگویی"),
-        ("smart_help", "راهنمای هوشمند"), ("context_memory", "حافظه زمینه"),
-        ("finglish_detection", "فینگلیش"), ("sarcasm_detection", "کنایه"),
-        ("wave_detection", "موج تخلف"), ("image_moderation", "بررسی تصویر"),
-        ("link_reputation", "بررسی لینک"), ("duplicate_detection", "تبلیغ تکراری"),
-        ("behavior_anomaly", "رفتار غیرعادی"), ("impersonation_guard", "جعل هویت"),
-        ("quarantine", "قرنطینه"), ("advanced_panel", "پنل پیشرفته"),
-        ("role_permissions", "سطوح دسترسی"), ("ticket_appeals", "تیکت اعتراض"),
-        ("analytics", "تحلیل آمار"), ("custom_rules", "قوانین سفارشی"),
-        ("multi_group", "چندگروهی"), ("personalized_welcome", "خوشامد شخصی"),
-        ("rules_assistant", "دستیار قوانین"), ("health_monitor", "سلامت سرویس"),
-        ("simulation_mode", "حالت آزمایشی")
-    ]
-    rows = []
-    for key, label in names:
-        rows.append([{"text": f"{label}: {'روشن' if flags.get(key, False) else 'خاموش'}",
-                      "callback_data": f"toggle:{key}"}])
-    rows.append([{"text": "گزارش ۲۴ ساعت", "callback_data": "report:1"},
-                 {"text": "گزارش ۷ روز", "callback_data": "report:7"}])
+    labels = {
+        "anti_raid":"ضدحمله", "welcome":"خوشامدگویی", "smart_help":"راهنمای هوشمند",
+        "context_memory":"حافظه زمینه", "finglish_detection":"فینگلیش", "sarcasm_detection":"کنایه",
+        "wave_detection":"موج تخلف", "image_moderation":"بررسی تصویر", "link_reputation":"بررسی لینک",
+        "duplicate_detection":"تبلیغ تکراری", "behavior_anomaly":"رفتار غیرعادی",
+        "impersonation_guard":"جعل هویت", "quarantine":"قرنطینه", "advanced_panel":"پنل پیشرفته",
+        "role_permissions":"سطوح دسترسی", "ticket_appeals":"تیکت اعتراض", "analytics":"تحلیل آمار",
+        "custom_rules":"قوانین سفارشی", "multi_group":"چندگروهی",
+        "personalized_welcome":"خوشامد شخصی", "rules_assistant":"دستیار قوانین",
+        "health_monitor":"سلامت سرویس", "simulation_mode":"حالت آزمایشی"
+    }
+    rows = [[{"text": f"{label}: {'روشن' if flags.get(key) else 'خاموش'}",
+              "callback_data": f"toggle:{key}"}] for key, label in labels.items()]
+    rows.append([{"text":"گزارش ۲۴ ساعت","callback_data":"report:1"},
+                 {"text":"گزارش ۷ روز","callback_data":"report:7"}])
     return {"inline_keyboard": rows}
 
-def _record_raid_event(chat_id, user_id, message_id):
+def _event(chat_id, user_id, message_id, category, action, explanation, confidence=0.65):
     session = SessionLocal()
     try:
         session.add(ModerationEvent(chat_id=str(chat_id), user_id=str(user_id),
-            message_id=str(message_id), category="spam", confidence=0.8, action="delete",
-            explanation="Anti-raid burst threshold exceeded"))
+            message_id=str(message_id), category=category, confidence=confidence,
+            action=action, explanation=str(explanation)[:500]))
         session.commit()
     finally:
         session.close()
+
+async def _quarantine_notice(chat_id, user_id, message_id, reason):
+    session = SessionLocal()
+    try:
+        case = QuarantineCase(chat_id=str(chat_id), user_id=str(user_id),
+            message_id=str(message_id), reason=str(reason)[:500])
+        session.add(case)
+        session.commit()
+        case_id = case.id
+    finally:
+        session.close()
+    await send_message(chat_id,
+        f"🔎 مورد شماره {case_id} برای بررسی مدیر علامت‌گذاری شد. تا تصمیم مدیر اقدامی تنبیهی انجام نمی‌شود.",
+        reply_markup={"inline_keyboard":[[
+            {"text":"محدودیت موقت","callback_data":f"quarantine:{case_id}:restrict"},
+            {"text":"رد گزارش","callback_data":f"quarantine:{case_id}:dismiss"}]]})
 
 @app.post("/telegram/webhook")
 async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: str | None = Header(default=None)):
@@ -97,38 +130,63 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
         actor = callback.get("from", {})
         msg = callback.get("message", {})
         chat_id = (msg.get("chat") or {}).get("id")
-        if chat_id and await _admin(chat_id, actor.get("id", 0)):
-            if data.startswith("toggle:"):
-                key = data.split(":", 1)[1]
-                if key in {"anti_raid","welcome","smart_help","context_memory","finglish_detection","sarcasm_detection","wave_detection","image_moderation","link_reputation","duplicate_detection","behavior_anomaly","impersonation_guard","quarantine","advanced_panel","role_permissions","ticket_appeals","analytics","custom_rules","multi_group","personalized_welcome","rules_assistant","health_monitor","simulation_mode"}:
-                    session = SessionLocal()
-                    try:
-                        cfg = session.get(ChatSettings, str(chat_id)) or ChatSettings(chat_id=str(chat_id))
-                        setattr(cfg, key, not bool(getattr(cfg, key)))
-                        session.add(cfg)
-                        session.commit()
-                        flags = {name: getattr(cfg, name) for name in ("anti_raid","welcome","smart_help","context_memory","finglish_detection","sarcasm_detection","wave_detection","image_moderation","link_reputation","duplicate_detection","behavior_anomaly","impersonation_guard","quarantine","advanced_panel","role_permissions","ticket_appeals","analytics","custom_rules","multi_group","personalized_welcome","rules_assistant","health_monitor","simulation_mode")}
-                    finally:
-                        session.close()
-                    await send_message(chat_id, "تنظیمات پنل به‌روزرسانی شد.", reply_markup=_panel_markup(flags))
-            elif data.startswith("report:"):
-                days = int(data.split(":", 1)[1])
-                report = report_counts(chat_id, days)
-                await send_message(chat_id, f"گزارش {days} روز اخیر\nتعداد رویدادها: {report['total']}\nجزئیات: {report['counts']}")
-            elif data.startswith("appeal:"):
-                appeal_id = int(data.split(":", 1)[1])
+        user_id = actor.get("id", 0)
+        if not chat_id or not await _can_review(chat_id, user_id):
+            await answer_callback(callback["id"], "دسترسی لازم را ندارید.")
+            return {"ok": True}
+        if data.startswith("toggle:"):
+            if not await _admin(chat_id, user_id):
+                await answer_callback(callback["id"], "فقط مدیر اصلی می‌تواند تنظیمات را تغییر دهد.")
+                return {"ok": True}
+            key = data.split(":", 1)[1]
+            if key in FEATURES:
                 session = SessionLocal()
                 try:
-                    item = session.get(Appeal, appeal_id)
-                    if item and item.chat_id == str(chat_id):
-                        item.status = "reviewed"
-                        session.commit()
-                        await send_message(chat_id, f"اعتراض شماره {appeal_id} به‌عنوان بررسی‌شده ثبت شد.")
+                    cfg = session.get(ChatSettings, str(chat_id)) or ChatSettings(chat_id=str(chat_id))
+                    setattr(cfg, key, not bool(getattr(cfg, key)))
+                    session.add(cfg)
+                    session.commit()
+                    flags = {name: bool(getattr(cfg, name)) for name in FEATURES}
                 finally:
                     session.close()
-        else:
-            await answer_callback(callback["id"], "فقط مدیران گروه می‌توانند از پنل استفاده کنند.")
-            return {"ok": True}
+                await send_message(chat_id, "تنظیمات به‌روزرسانی شد.", reply_markup=_panel_markup(flags))
+        elif data.startswith("report:"):
+            days = int(data.split(":", 1)[1])
+            report = report_counts(chat_id, days)
+            await send_message(chat_id, f"گزارش {days} روز اخیر\nرویدادها: {report['total']}\nجزئیات: {report['counts']}")
+        elif data.startswith("appeal:"):
+            appeal_id = int(data.split(":", 1)[1])
+            session = SessionLocal()
+            try:
+                item = session.get(Appeal, appeal_id)
+                if item and item.chat_id == str(chat_id):
+                    item.status = "reviewed"
+                    session.commit()
+                    await send_message(chat_id, f"اعتراض شماره {appeal_id} بررسی‌شده ثبت شد.")
+            finally:
+                session.close()
+        elif data.startswith("quarantine:"):
+            _, raw_id, decision = data.split(":", 2)
+            session = SessionLocal()
+            try:
+                case = session.get(QuarantineCase, int(raw_id))
+                if not case or case.chat_id != str(chat_id) or case.status != "pending":
+                    await answer_callback(callback["id"], "این مورد قبلاً بررسی شده یا وجود ندارد.")
+                    return {"ok": True}
+                if decision == "restrict":
+                    try:
+                        await mute_member(chat_id, int(case.user_id), settings.mute_minutes)
+                        case.status = "restricted_by_admin"
+                        _event(chat_id, case.user_id, case.message_id, "quarantine", "admin_mute", "Approved by group moderator")
+                    except Exception:
+                        await answer_callback(callback["id"], "اعمال محدودیت ناموفق بود؛ دسترسی ربات را بررسی کنید.")
+                        return {"ok": True}
+                else:
+                    case.status = "dismissed"
+                session.commit()
+            finally:
+                session.close()
+            await send_message(chat_id, f"پرونده قرنطینه {raw_id}: {case.status}")
         await answer_callback(callback["id"])
         return {"ok": True}
 
@@ -144,120 +202,227 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
     new_members = message.get("new_chat_members") or []
     if new_members:
         flags = _settings(chat_id)
-        if flags["welcome"] and flags["personalized_welcome"]
+        if flags["welcome"] and flags["personalized_welcome"]:
             for newcomer in new_members:
                 await send_message(chat_id, f"به گروه خوش آمدی، {newcomer.get('first_name', 'دوست عزیز')}! برای آشنایی با قوانین از /rules استفاده کن.")
-        try:
-            admins = await get_chat_administrators(chat_id)
-            admin_ids = {a.get("user", {}).get("id") for a in admins}
-            admin_names = {str(a.get("user", {}).get("first_name", "")).casefold()
-                           for a in admins if a.get("user", {}).get("id") not in {n.get("id") for n in new_members}}
-            for newcomer in new_members:
-                if flags["impersonation_guard"] and newcomer.get("id") not in admin_ids and str(newcomer.get("first_name", "")).casefold() in admin_names:
-                    await send_message(chat_id, "⚠️ نام عضو تازه‌وارد شبیه نام یکی از مدیران است؛ هویت او را از روی شناسه حساب بررسی کنید.")
-        except Exception:
-            pass
+        if flags["impersonation_guard"]:
+            try:
+                admins = await get_chat_administrators(chat_id)
+                admin_ids = {a.get("user", {}).get("id") for a in admins}
+                admin_names = {str(a.get("user", {}).get("first_name", "")).casefold()
+                               for a in admins if a.get("user", {}).get("id") not in {n.get("id") for n in new_members}}
+                for newcomer in new_members:
+                    if newcomer.get("id") not in admin_ids and str(newcomer.get("first_name", "")).casefold() in admin_names:
+                        await send_message(chat_id, "⚠️ نام عضو تازه‌وارد شبیه نام مدیر است؛ این فقط یک هشدار ظاهری است و هویت را ثابت نمی‌کند.")
+            except Exception:
+                pass
         return {"ok": True}
 
     if text.startswith("/"):
         command = text.split()[0].split("@")[0].lower()
+        args = text.partition(" ")[2].strip()
         if command in {"/help", "/start"}:
-            await send_message(chat_id, "🛡 AI Guardian v0.3\n/help | /status | /rules\n/panel پنل مدیر | /report | /weekly\n/appeal متن اعتراض | /backup | /restore JSON")
+            await send_message(chat_id, "🛡 AI Guardian v0.5\n/help | /status | /rules\n/panel | /report | /weekly\n/appeal متن | /appeals\n/rule_add عبارت | /rule_list | /rule_remove شناسه\n/mod_grant شناسه reviewer|moderator | /mod_revoke شناسه\n/backup | /restore JSON")
         elif command == "/status":
             await send_message(chat_id, f"وضعیت: فعال\nهوش مصنوعی: {'فعال' if settings.ai_enabled else 'غیرفعال'}\nبن دائمی خودکار: غیرفعال")
         elif command == "/rules":
-            await send_message(chat_id, "قوانین: اسپم، کلاهبرداری، لینک مشکوک، تهدید و آزار هدفمند ممنوع است. شوخی و اختلاف نظر معمولی تخلف محسوب نمی‌شود. تصمیم‌های شدید قابل بررسی مدیر هستند.")
+            session = SessionLocal()
+            try:
+                rules = session.scalars(select(CustomRule).where(CustomRule.chat_id == str(chat_id), CustomRule.enabled == True)).all()
+                custom = "\n".join(f"• {r.phrase}" for r in rules[:20])
+            finally:
+                session.close()
+            await send_message(chat_id, "قوانین پایه: اسپم و کلاهبرداری ممنوع؛ شوخی و اختلاف نظر معمولی تخلف نیست.\nقوانین گروه:\n" + (custom or "هنوز قانون سفارشی ثبت نشده است."))
         elif command == "/panel":
             if await _admin(chat_id, user_id):
                 await send_message(chat_id, "پنل مدیریت AI Guardian", reply_markup=_panel_markup(_settings(chat_id)))
             else:
                 await send_message(chat_id, "این دستور فقط برای مدیران گروه است.")
         elif command in {"/report", "/weekly"}:
-            if await _admin(chat_id, user_id):
+            if await _can_review(chat_id, user_id):
                 days = 7 if command == "/weekly" else 1
                 report = report_counts(chat_id, days)
                 await send_message(chat_id, f"گزارش {days} روز اخیر\nرویدادها: {report['total']}\nاقدامات: {report['counts']}")
             else:
-                await send_message(chat_id, "گزارش فقط برای مدیران قابل مشاهده است.")
+                await send_message(chat_id, "گزارش فقط برای مدیران و ناظران مجاز است.")
+        elif command == "/appeal":
+            if args:
+                session = SessionLocal()
+                try:
+                    session.add(Appeal(chat_id=str(chat_id), user_id=str(user_id), message=args[:2000]))
+                    session.commit()
+                finally:
+                    session.close()
+                await send_message(chat_id, "اعتراض ثبت شد. مدیران می‌توانند آن را بررسی کنند.")
+            else:
+                await send_message(chat_id, "روش ثبت: /appeal توضیح اعتراض")
         elif command == "/appeals":
-            if await _admin(chat_id, user_id):
+            if await _can_review(chat_id, user_id):
                 session = SessionLocal()
                 try:
                     items = session.scalars(select(Appeal).where(Appeal.chat_id == str(chat_id), Appeal.status == "open").order_by(Appeal.id.desc()).limit(10)).all()
                     if not items:
                         await send_message(chat_id, "اعتراض بازی وجود ندارد.")
                     for item in items:
-                        await send_message(chat_id, f"اعتراض #{item.id} از کاربر {item.user_id}: {item.message[:700]}",
-                            reply_markup={"inline_keyboard": [[{"text": "ثبت بررسی", "callback_data": f"appeal:{item.id}"}]]})
+                        await send_message(chat_id, f"اعتراض #{item.id} (شناسه کاربر: {item.user_id}): {item.message[:500]}",
+                            reply_markup={"inline_keyboard":[[{"text":"ثبت بررسی","callback_data":f"appeal:{item.id}"}]]})
                 finally:
                     session.close()
             else:
-                await send_message(chat_id, "فقط مدیران دسترسی دارند.")
-        elif command == "/appeal":
-            appeal_text = text.partition(" ")[2].strip()
-            if appeal_text:
+                await send_message(chat_id, "فقط مدیران و ناظران مجاز دسترسی دارند.")
+        elif command == "/rule_add":
+            if await _admin(chat_id, user_id) and args:
                 session = SessionLocal()
                 try:
-                    session.add(Appeal(chat_id=str(chat_id), user_id=str(user_id), message=appeal_text))
+                    session.add(CustomRule(chat_id=str(chat_id), phrase=args[:180], created_by=str(user_id)))
                     session.commit()
                 finally:
                     session.close()
-                await send_message(chat_id, "اعتراض ثبت شد. مدیران می‌توانند با /appeals آن را بررسی کنند.")
+                await send_message(chat_id, "قانون سفارشی اضافه شد. این عبارت برای علامت‌گذاری و بررسی استفاده می‌شود، نه حذف خودکار.")
             else:
-                await send_message(chat_id, "برای ثبت اعتراض بنویسید: /appeal توضیح اعتراض")
+                await send_message(chat_id, "فقط مدیر گروه می‌تواند قانون اضافه کند. روش: /rule_add عبارت")
+        elif command == "/rule_list":
+            if await _admin(chat_id, user_id):
+                session = SessionLocal()
+                try:
+                    rules = session.scalars(select(CustomRule).where(CustomRule.chat_id == str(chat_id), CustomRule.enabled == True)).all()
+                    result = "\n".join(f"{r.id}: {r.phrase}" for r in rules) or "قانونی ثبت نشده است."
+                finally:
+                    session.close()
+                await send_message(chat_id, result[:3500])
+            else:
+                await send_message(chat_id, "فقط مدیران دسترسی دارند.")
+        elif command == "/rule_remove":
+            if await _admin(chat_id, user_id):
+                try:
+                    rule_id = int(args)
+                    session = SessionLocal()
+                    try:
+                        rule = session.get(CustomRule, rule_id)
+                        if rule and rule.chat_id == str(chat_id):
+                            rule.enabled = False
+                            session.commit()
+                            outcome = "قانون غیرفعال شد."
+                        else:
+                            outcome = "قانون پیدا نشد."
+                    finally:
+                        session.close()
+                    await send_message(chat_id, outcome)
+                except ValueError:
+                    await send_message(chat_id, "روش: /rule_remove شناسه")
+            else:
+                await send_message(chat_id, "فقط مدیران دسترسی دارند.")
+        elif command == "/mod_grant":
+            if await _admin(chat_id, user_id):
+                parts = args.split()
+                if len(parts) == 2 and parts[1] in {"reviewer", "moderator"} and parts[0].lstrip("-").isdigit():
+                    session = SessionLocal()
+                    try:
+                        session.add(ModeratorRole(chat_id=str(chat_id), user_id=parts[0], role=parts[1], granted_by=str(user_id)))
+                        session.commit()
+                    finally:
+                        session.close()
+                    await send_message(chat_id, "نقش ثبت شد. ناظر می‌تواند گزارش‌ها و اعتراض‌ها را بررسی کند؛ تغییر تنظیمات همچنان فقط برای مدیر اصلی است.")
+                else:
+                    await send_message(chat_id, "روش: /mod_grant شناسه reviewer یا /mod_grant شناسه moderator")
+            else:
+                await send_message(chat_id, "فقط مدیر اصلی می‌تواند نقش بدهد.")
+        elif command == "/mod_revoke":
+            if await _admin(chat_id, user_id):
+                session = SessionLocal()
+                try:
+                    role = session.scalar(select(ModeratorRole).where(ModeratorRole.chat_id == str(chat_id), ModeratorRole.user_id == args))
+                    if role:
+                        session.delete(role)
+                        session.commit()
+                        outcome = "دسترسی ناظر لغو شد."
+                    else:
+                        outcome = "نقشی برای این شناسه پیدا نشد."
+                finally:
+                    session.close()
+                await send_message(chat_id, outcome)
+            else:
+                await send_message(chat_id, "فقط مدیر اصلی می‌تواند نقش لغو کند.")
         elif command == "/backup":
             if await _admin(chat_id, user_id):
-                flags = _settings(chat_id)
-                backup = {"chat_id": str(chat_id), **flags}
-                await send_message(chat_id, "پشتیبان تنظیمات (JSON):\n" + json.dumps(backup, ensure_ascii=False))
+                session = SessionLocal()
+                try:
+                    cfg = session.get(ChatSettings, str(chat_id))
+                    flags = {key: bool(getattr(cfg, key)) for key in FEATURES} if cfg else _settings(chat_id)
+                    rules = session.scalars(select(CustomRule).where(CustomRule.chat_id == str(chat_id), CustomRule.enabled == True)).all()
+                    backup = {"chat_id":str(chat_id), "flags":flags, "rules":[r.phrase for r in rules]}
+                finally:
+                    session.close()
+                await send_message(chat_id, "پشتیبان تنظیمات:\n" + json.dumps(backup, ensure_ascii=False)[:3500])
             else:
                 await send_message(chat_id, "فقط مدیران دسترسی دارند.")
         elif command == "/restore":
             if await _admin(chat_id, user_id):
                 try:
-                    data = json.loads(text.partition(" ")[2].strip())
-                    if str(data.get("chat_id")) != str(chat_id) or not all(isinstance(data.get(k), bool) for k in ("anti_raid", "welcome", "smart_help")):
-                        raise ValueError("Invalid backup")
+                    data = json.loads(args)
+                    if str(data.get("chat_id")) != str(chat_id) or not isinstance(data.get("flags"), dict):
+                        raise ValueError("invalid backup")
+                    if any(key not in FEATURES or not isinstance(value, bool) for key, value in data["flags"].items()):
+                        raise ValueError("invalid flags")
                     session = SessionLocal()
                     try:
                         cfg = session.get(ChatSettings, str(chat_id)) or ChatSettings(chat_id=str(chat_id))
-                        for key in ("anti_raid", "welcome", "smart_help"):
-                            setattr(cfg, key, data[key])
+                        for key, value in data["flags"].items():
+                            setattr(cfg, key, value)
                         session.add(cfg)
+                        session.query(CustomRule).filter(CustomRule.chat_id == str(chat_id)).delete()
+                        for phrase in data.get("rules", [])[:100]:
+                            if isinstance(phrase, str) and phrase.strip():
+                                session.add(CustomRule(chat_id=str(chat_id), phrase=phrase[:180], created_by=str(user_id)))
                         session.commit()
                     finally:
                         session.close()
-                    await send_message(chat_id, "تنظیمات از پشتیبان بازیابی شد.")
+                    await send_message(chat_id, "تنظیمات و قوانین پشتیبان بازیابی شدند.")
                 except Exception:
-                    await send_message(chat_id, "فایل پشتیبان معتبر نیست. JSON خروجی /backup را بدون تغییر بعد از /restore قرار دهید.")
+                    await send_message(chat_id, "پشتیبان معتبر نیست یا با این گروه مطابقت ندارد.")
             else:
                 await send_message(chat_id, "فقط مدیران دسترسی دارند.")
         return {"ok": True}
 
     if sender.get("is_bot") or not text.strip():
+        if message.get("photo") and _settings(chat_id)["image_moderation"]:
+            await _quarantine_notice(chat_id, user_id, message_id, "Image attachment requires human review; vision model is not connected.")
         return {"ok": True}
     try:
         member = await get_chat_member(chat_id, user_id)
         is_admin = _is_admin(member.get("status", ""))
     except Exception:
         return {"ok": True}
+    if is_admin:
+        return {"ok": True}
+
     flags = _settings(chat_id)
     if flags["smart_help"] and text.strip().lower() in {"قوانین", "راهنما", "help"}:
         await send_message(chat_id, "برای دیدن قوانین گروه /rules را بزنید.")
         return {"ok": True}
 
-    # Image detection is review-only until a vision provider is configured.
-    if flags["image_moderation"] and image_needs_review(message):
-        await send_message(chat_id, "🖼️ یک تصویر برای بررسی مدیر علامت‌گذاری شد؛ تشخیص خودکار تصویر هنوز به سرویس بینایی متصل نیست.")
+    if flags["anti_raid"] and flags["behavior_anomaly"] and behavior_burst(chat_id, user_id, limit=8, window=10):
+        _event(chat_id, user_id, message_id, "spam", "would_slow_down" if flags["simulation_mode"] else "burst_review", "Per-user burst heuristic")
+        if not flags["simulation_mode"]:
+            await _quarantine_notice(chat_id, user_id, message_id, "Unusual message burst; moderator review required.")
         return {"ok": True}
 
-    if flags["anti_raid"] and not is_admin and behavior_burst(chat_id, user_id, limit=8, window=10):
-        if not flags["simulation_mode"]:
-            try:
-                await delete_message(chat_id, message_id)
-            except Exception:
-                pass
-        _record_raid_event(chat_id, user_id, message_id)
+    if flags["image_moderation"] and image_needs_review(message):
+        await _quarantine_notice(chat_id, user_id, message_id, "Image attachment requires human review; vision model is not connected.")
+        return {"ok": True}
+
+    session = SessionLocal()
+    try:
+        rules = session.scalars(select(CustomRule).where(CustomRule.chat_id == str(chat_id), CustomRule.enabled == True)).all()
+        phrases = [rule.phrase for rule in rules]
+    finally:
+        session.close()
+    matched_rule = custom_rule_match(text, phrases) if flags["custom_rules"] else None
+    if matched_rule:
+        _event(chat_id, user_id, message_id, "custom_rule", "review", f"Matched custom phrase: {matched_rule}")
+        if flags["simulation_mode"]:
+            return {"ok": True}
+        await _quarantine_notice(chat_id, user_id, message_id, f"Matched group rule: {matched_rule}")
         return {"ok": True}
 
     duplicate = False
@@ -268,40 +433,29 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
     context = (reply.get("text") or reply.get("caption") or "")[:1200]
     if flags["context_memory"]:
         context = (context + "\n" + remember_context(chat_id, user_id, text))[-1800:]
-    verdict = await evaluate(chat_id, user_id, message_id, text, is_admin, context,
-                             simulation=flags["simulation_mode"])
+    if flags["finglish_detection"] and finglish_hint(text):
+        context += "\nNote: likely Finglish transliteration; interpret language context carefully."
+    verdict = await evaluate(chat_id, user_id, message_id, text, is_admin, context, simulation=flags["simulation_mode"])
+
     if duplicate or link_reasons:
-        session = SessionLocal()
-        try:
-            session.add(ModerationEvent(chat_id=str(chat_id), user_id=str(user_id),
-                message_id=str(message_id), category="duplicate" if duplicate else "link_review",
-                confidence=0.65, action="review" if flags["simulation_mode"] else "flag",
-                explanation=str({"duplicate": duplicate, "link_review_reasons": link_reasons})[:500]))
-            session.commit()
-        finally:
-            session.close()
+        _event(chat_id, user_id, message_id, "duplicate" if duplicate else "link_review",
+               "review" if flags["simulation_mode"] else "flag",
+               {"duplicate":duplicate, "link_review_reasons":link_reasons})
         if flags["simulation_mode"]:
             return {"ok": True}
-        if duplicate:
-            try:
-                await delete_message(chat_id, message_id)
-            except Exception:
-                pass
+        if flags["quarantine"]:
+            await _quarantine_notice(chat_id, user_id, message_id, f"Duplicate/link signal: {link_reasons}")
             return {"ok": True}
 
     action = verdict["action"]
     if action == "delete":
         try:
             await delete_message(chat_id, message_id)
-            await send_message(chat_id, f"⚠️ پیام مشکوک حذف شد. دسته: {verdict['category']} | امتیاز ریسک: {verdict.get('risk_score', 0)}. برای اعتراض /appeal را بزنید.")
+            await send_message(chat_id, f"پیام طبق قوانین گروه حذف شد. دسته: {verdict['category']}. برای اعتراض /appeal را بزنید.")
         except Exception:
             pass
     elif action == "warn":
-        await send_message(chat_id, f"⚠️ لطفاً قوانین گروه را رعایت کنید. دسته: {verdict['category']} | اخطار: {verdict.get('warnings', 0)} | ریسک: {verdict.get('risk_score', 0)}", reply_to=message_id)
+        await send_message(chat_id, f"لطفاً قوانین گروه را رعایت کنید. دسته: {verdict['category']} | اخطار: {verdict.get('warnings', 0)}", reply_to=message_id)
     elif action == "mute":
-        try:
-            await mute_member(chat_id, user_id, settings.mute_minutes)
-            await send_message(chat_id, f"🔇 محدودیت موقت {settings.mute_minutes} دقیقه‌ای اعمال شد. برای اعتراض /appeal را بزنید.")
-        except Exception:
-            await send_message(chat_id, "⚠️ نیاز به بررسی مدیر: اعمال محدودیت موقت ناموفق بود.")
+        await _quarantine_notice(chat_id, user_id, message_id, "Repeated high-confidence moderation signals; moderator approval required.")
     return {"ok": True}
