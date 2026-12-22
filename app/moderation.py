@@ -28,15 +28,19 @@ async def evaluate(chat_id: int, user_id: int, message_id: int, text: str, is_ad
     try:
         state = session.scalar(select(MemberState).where(
             MemberState.chat_id == str(chat_id), MemberState.user_id == str(user_id)))
-        if state is None:
-            state = MemberState(chat_id=str(chat_id), user_id=str(user_id), warnings=0)
-            session.add(state)
-            session.flush()
-        if action in {"warn", "delete"}:
-            state.warnings += 1
-        risk_score = min(100, state.warnings * 20 + (20 if category in {"threat", "scam"} else 0))
-        if state.warnings >= settings.warnings_before_mute and confidence >= settings.mute_threshold:
+        current_warnings = state.warnings if state is not None else 0
+        proposed_warnings = current_warnings + (1 if action in {"warn", "delete"} else 0)
+        risk_score = min(100, proposed_warnings * 20 + (20 if category in {"threat", "scam"} else 0))
+        if proposed_warnings >= settings.warnings_before_mute and confidence >= settings.mute_threshold:
             action = "mute"
+        # Simulation must not mutate warning counters; otherwise dry-runs can later
+        # cause an unexpected mute after simulation is switched off.
+        if not simulation:
+            if state is None:
+                state = MemberState(chat_id=str(chat_id), user_id=str(user_id), warnings=proposed_warnings)
+                session.add(state)
+            else:
+                state.warnings = proposed_warnings
         logged_action = f"would_{action}" if simulation and action != "allow" else action
         session.add(ModerationEvent(
             chat_id=str(chat_id), user_id=str(user_id), message_id=str(message_id),
@@ -47,7 +51,7 @@ async def evaluate(chat_id: int, user_id: int, message_id: int, text: str, is_ad
         effective_action = "allow" if simulation else action
         return {"action": effective_action, "would_action": action, "simulation": simulation,
                 "category": category, "confidence": confidence,
-                "reason": result["reason"], "warnings": state.warnings,
+                "reason": result["reason"], "warnings": proposed_warnings,
                 "risk_score": risk_score, "tone": tone, "provider": provider}
     finally:
         session.close()
