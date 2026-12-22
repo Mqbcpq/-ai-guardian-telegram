@@ -5,3 +5,5 @@ SQLAlchemy==2.0.39
 psycopg[binary]==3.2.6
 pydantic-settings==2.8.1
 pytest==8.3.5
+redis==5.2.1
+APScheduler==3.11.0
