@@ -63,3 +63,16 @@ async def inspect_telegram_photo(file_id: str) -> dict:
         image_response.raise_for_status()
         mime = image_response.headers.get("content-type", "image/jpeg").split(";")[0]
         return await inspect_image_bytes(image_response.content, mime)
+
+async def shared_duplicate_seen(chat_id: int, digest: str, ttl_seconds: int = 900) -> bool | None:
+    client = await cache_client()
+    if client is None:
+        return None
+    try:
+        key = "guardian:duplicate:" + str(chat_id) + ":" + digest
+        inserted = await client.set(key, "1", ex=ttl_seconds, nx=True)
+        return not bool(inserted)
+    except Exception:
+        return None
+    finally:
+        await client.aclose()
