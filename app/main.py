@@ -12,7 +12,8 @@ from app.features import (duplicate_fingerprint, link_risk, remember_context,
                           custom_rule_match)
 from app.telegram import (send_message, delete_message, mute_member, get_chat_member,
                           get_chat_administrators, answer_callback)
-from app.integrations import check_url_reputation, inspect_telegram_photo, send_outage_alert
+from app.integrations import check_url_reputation, inspect_telegram_photo, send_outage_alert, cache_client
+from app.scheduler import start_scheduler, stop_scheduler
 
 FEATURES = (
     "anti_raid", "welcome", "smart_help", "context_memory", "finglish_detection",
@@ -25,9 +26,29 @@ FEATURES = (
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    start_scheduler()
     yield
+    stop_scheduler()
 
 app = FastAPI(title="AI Guardian", version="0.5.0", lifespan=lifespan)
+
+
+@app.get("/dashboard")
+async def dashboard(x_dashboard_token: str | None = Header(default=None)):
+    if not settings.dashboard_token or not x_dashboard_token or not hmac.compare_digest(settings.dashboard_token, x_dashboard_token):
+        raise HTTPException(status_code=401, detail="dashboard access denied")
+    session = SessionLocal()
+    try:
+        chat_ids = session.scalars(select(ChatSettings.chat_id)).all()
+        event_chats = session.scalars(select(ModerationEvent.chat_id).distinct()).all()
+        all_chats = sorted(set(chat_ids) | set(event_chats))
+        groups = []
+        for chat_id in all_chats:
+            recent = report_counts(int(chat_id), 7)
+            groups.append({"chat_id": chat_id, "events_last_7_days": recent["total"], "actions": recent["counts"]})
+        return {"groups": groups, "group_count": len(groups), "privacy": "chat IDs only; no message text"}
+    finally:
+        session.close()
 
 @app.get("/")
 async def root():
@@ -38,7 +59,10 @@ async def health():
     try:
         with engine.connect() as connection:
             connection.exec_driver_sql("SELECT 1")
-        return {"status": "ok", "database": "ok"}
+        cache = await cache_client()
+        if cache is not None:
+            await cache.aclose()
+        return {"status": "ok", "database": "ok", "redis": "ok" if cache else ("not_configured" if not settings.redis_url else "unavailable")}
     except Exception:
         await send_outage_alert("AI Guardian health check failed: database unavailable")
         raise HTTPException(status_code=503, detail="database unavailable")
