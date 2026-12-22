@@ -2,6 +2,7 @@ services:
   - type: web
     name: ai-guardian-telegram
     runtime: python
+    region: frankfurt
     plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
@@ -12,18 +13,20 @@ services:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: TELEGRAM_WEBHOOK_SECRET
-        sync: false
+        generateValue: true
       - key: DATABASE_URL
-        sync: false
+        fromDatabase:
+          name: ai-guardian-db
+          property: connectionString
       - key: NVIDIA_API_KEY
         sync: false
       - key: NVIDIA_MODEL
         value: nvidia/llama-3.1-nemotron-ultra-253b-v1
-      - key: SECONDARY_AI_API_KEY
-        sync: false
-      - key: SECONDARY_AI_BASE_URL
-        sync: false
-      - key: SECONDARY_AI_MODEL
-        sync: false
       - key: AI_ENABLED
         value: "true"
+
+databases:
+  - name: ai-guardian-db
+    plan: free
+    region: frankfurt
+    databaseName: ai_guardian
