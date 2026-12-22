@@ -52,13 +52,27 @@ async def _admin(chat_id: int, user_id: int):
         return False
 
 def _panel_markup(flags):
-    return {"inline_keyboard": [
-        [{"text": f"ضدحمله: {'روشن' if flags['anti_raid'] else 'خاموش'}", "callback_data": "toggle:anti_raid"}],
-        [{"text": f"خوشامدگویی: {'روشن' if flags['welcome'] else 'خاموش'}", "callback_data": "toggle:welcome"}],
-        [{"text": f"راهنمای هوشمند: {'روشن' if flags['smart_help'] else 'خاموش'}", "callback_data": "toggle:smart_help"}],
-        [{"text": "گزارش ۲۴ ساعت", "callback_data": "report:1"},
-         {"text": "گزارش ۷ روز", "callback_data": "report:7"}]
-    ]}
+    names = [
+        ("anti_raid", "ضدحمله"), ("welcome", "خوشامدگویی"),
+        ("smart_help", "راهنمای هوشمند"), ("context_memory", "حافظه زمینه"),
+        ("finglish_detection", "فینگلیش"), ("sarcasm_detection", "کنایه"),
+        ("wave_detection", "موج تخلف"), ("image_moderation", "بررسی تصویر"),
+        ("link_reputation", "بررسی لینک"), ("duplicate_detection", "تبلیغ تکراری"),
+        ("behavior_anomaly", "رفتار غیرعادی"), ("impersonation_guard", "جعل هویت"),
+        ("quarantine", "قرنطینه"), ("advanced_panel", "پنل پیشرفته"),
+        ("role_permissions", "سطوح دسترسی"), ("ticket_appeals", "تیکت اعتراض"),
+        ("analytics", "تحلیل آمار"), ("custom_rules", "قوانین سفارشی"),
+        ("multi_group", "چندگروهی"), ("personalized_welcome", "خوشامد شخصی"),
+        ("rules_assistant", "دستیار قوانین"), ("health_monitor", "سلامت سرویس"),
+        ("simulation_mode", "حالت آزمایشی")
+    ]
+    rows = []
+    for key, label in names:
+        rows.append([{"text": f"{label}: {'روشن' if flags.get(key, False) else 'خاموش'}",
+                      "callback_data": f"toggle:{key}"}])
+    rows.append([{"text": "گزارش ۲۴ ساعت", "callback_data": "report:1"},
+                 {"text": "گزارش ۷ روز", "callback_data": "report:7"}])
+    return {"inline_keyboard": rows}
 
 def _record_raid_event(chat_id, user_id, message_id):
     session = SessionLocal()
