@@ -1,4 +1,4 @@
-from app.features import normalize_text, finglish_hint, link_risk, duplicate_fingerprint, custom_rule_match, image_needs_review
+from app.features import normalize_text, finglish_hint, link_risk, extract_urls, duplicate_fingerprint, custom_rule_match, image_needs_review
 
 
 def test_normalize_persian_variants():
@@ -55,3 +55,8 @@ def test_process_local_caches_are_bounded():
         features._recent_text.clear()
         features._recent_fingerprints.clear()
         features._recent_activity.clear()
+
+
+def test_extract_urls_stops_at_whitespace_and_keeps_multiple_links():
+    text = "Visit https://example.com/path and www.example.org now"
+    assert extract_urls(text) == ["https://example.com/path", "www.example.org"]
