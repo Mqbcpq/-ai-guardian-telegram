@@ -10,7 +10,7 @@ from app.moderation import evaluate, report_counts
 from app.features import (duplicate_fingerprint, link_risk, extract_urls, remember_context,
                           image_needs_review, behavior_burst, finglish_hint,
                           custom_rule_match)
-from app.telegram import (send_message, delete_message, mute_member, get_chat_member,
+from app.telegram import (send_message, delete_message, mute_member, ban_member, get_chat_member,
                           get_chat_administrators, answer_callback, register_webhook)
 from app.integrations import check_url_reputation, inspect_telegram_photo, send_outage_alert, cache_client, shared_duplicate_seen
 from app.scheduler import start_scheduler, stop_scheduler
@@ -532,6 +532,14 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
             pass
     elif action == "warn":
         await send_message(chat_id, f"لطفاً قوانین گروه را رعایت کنید. دسته: {verdict['category']} | اخطار: {verdict.get('warnings', 0)}", reply_to=message_id)
+    elif action == "ban":
+        try:
+            await delete_message(chat_id, message_id)
+            await ban_member(chat_id, user_id, settings.ban_hours)
+            await send_message(chat_id, f"⛔ کاربر پس از {verdict.get('warnings', 0)} اخطار، به مدت {settings.ban_hours} ساعت از گروه محروم شد.")
+        except Exception as exc:
+            _event(chat_id, user_id, message_id, "moderation", "ban_failed", type(exc).__name__)
+            await send_message(chat_id, "⚠️ حذف پیام یا محرومیت ناموفق بود؛ دسترسی ادمین ربات را بررسی کنید.")
     elif action == "mute":
         await _quarantine_notice(chat_id, user_id, message_id, "Repeated high-confidence moderation signals; moderator approval required.")
     return {"ok": True}
